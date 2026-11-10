@@ -6,6 +6,7 @@ import { CatalogueModule } from "./catalogue/catalogue.module";
 import { CommerceModule } from "./commerce/commerce.module";
 import { ContentModule } from "./content/content.module";
 import { HealthController } from "./health/health.controller";
+import { OperationsModule } from "./operations/operations.module";
 import { PricingModule } from "./pricing/pricing.module";
 import { PrismaModule } from "./prisma/prisma.module";
 import { SalesModule } from "./sales/sales.module";
@@ -26,6 +27,7 @@ import { SalesModule } from "./sales/sales.module";
     AuthModule,
     ContentModule,
     SalesModule,
+    OperationsModule,
   ],
   controllers: [HealthController],
   providers: [{ provide: APP_GUARD, useClass: ThrottlerGuard }],

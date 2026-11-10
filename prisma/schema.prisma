@@ -572,38 +572,40 @@ model OrderSequence {
 }
 
 model Order {
-  id                 String       @id @default(uuid()) @db.Uuid
-  orderNumber        String       @unique @map("order_number")
-  userId             String       @map("user_id") @db.Uuid
-  user               User         @relation(fields: [userId], references: [id], onDelete: Restrict)
-  status             OrderStatus  @default(AWAITING_PAYMENT)
+  id                 String          @id @default(uuid()) @db.Uuid
+  orderNumber        String          @unique @map("order_number")
+  userId             String          @map("user_id") @db.Uuid
+  user               User            @relation(fields: [userId], references: [id], onDelete: Restrict)
+  status             OrderStatus     @default(AWAITING_PAYMENT)
   /// Client-supplied key so a retried "Place order" never creates a second order.
-  idempotencyKey     String       @map("idempotency_key")
+  idempotencyKey     String          @map("idempotency_key")
   /// {name, phone, email}
   contact            Json
-  billingAddress     Json         @map("billing_address")
-  shippingAddress    Json         @map("shipping_address")
+  billingAddress     Json            @map("billing_address")
+  shippingAddress    Json            @map("shipping_address")
   gstin              String?
-  companyName        String?      @map("company_name")
-  placeOfSupplyState String       @map("place_of_supply_state")
-  subtotal           Decimal      @db.Decimal(12, 2)
-  discountTotal      Decimal      @default(0) @map("discount_total") @db.Decimal(12, 2)
-  shippingTotal      Decimal      @default(0) @map("shipping_total") @db.Decimal(12, 2)
-  taxTotal           Decimal      @map("tax_total") @db.Decimal(12, 2)
-  grandTotal         Decimal      @map("grand_total") @db.Decimal(12, 2)
-  currency           String       @default("INR")
-  onHold             Boolean      @default(false) @map("on_hold")
-  holdReason         String?      @map("hold_reason")
-  holdReviewOn       DateTime?    @map("hold_review_on")
-  cancelReason       String?      @map("cancel_reason")
-  cancelledAt        DateTime?    @map("cancelled_at")
-  placedAt           DateTime     @default(now()) @map("placed_at")
-  paidAt             DateTime?    @map("paid_at")
-  updatedAt          DateTime     @updatedAt @map("updated_at")
+  companyName        String?         @map("company_name")
+  placeOfSupplyState String          @map("place_of_supply_state")
+  subtotal           Decimal         @db.Decimal(12, 2)
+  discountTotal      Decimal         @default(0) @map("discount_total") @db.Decimal(12, 2)
+  shippingTotal      Decimal         @default(0) @map("shipping_total") @db.Decimal(12, 2)
+  taxTotal           Decimal         @map("tax_total") @db.Decimal(12, 2)
+  grandTotal         Decimal         @map("grand_total") @db.Decimal(12, 2)
+  currency           String          @default("INR")
+  onHold             Boolean         @default(false) @map("on_hold")
+  holdReason         String?         @map("hold_reason")
+  holdReviewOn       DateTime?       @map("hold_review_on")
+  cancelReason       String?         @map("cancel_reason")
+  cancelledAt        DateTime?       @map("cancelled_at")
+  placedAt           DateTime        @default(now()) @map("placed_at")
+  paidAt             DateTime?       @map("paid_at")
+  updatedAt          DateTime        @updatedAt @map("updated_at")
   items              OrderItem[]
   events             OrderEvent[]
   payments           Payment[]
   refunds            Refund[]
+  jobs               ProductionJob[]
+  shipments          Shipment[]
 
   @@unique([userId, idempotencyKey])
   @@index([status, placedAt])
@@ -631,6 +633,8 @@ model OrderItem {
   lineTotal        Decimal         @map("line_total") @db.Decimal(12, 2)
   status           OrderItemStatus @default(ACTIVE)
   cancelledAt      DateTime?       @map("cancelled_at")
+  job              ProductionJob?
+  shipmentItems    ShipmentItem[]
 
   @@index([orderId])
   @@map("order_items")
@@ -837,4 +841,93 @@ model QuoteRevision {
 
   @@unique([quoteId, revision])
   @@map("quote_revisions")
+}
+
+// ------------------------------------------------------------ production, QC and shipments (AD-PRD, AD-QC, AD-SHP)
+
+/// Simple named counters for job and shipment numbers (J-0001, SH-0001).
+model Counter {
+  key  String @id
+  last Int    @default(0)
+
+  @@map("counters")
+}
+
+enum JobStatus {
+  QUEUED
+  PRINTING
+  FINISHING
+  QUALITY_CHECK
+  DONE
+}
+
+/// One production job per order item (AD-PRD-01). Until artwork review exists (needs D-05),
+/// staff start a job by hand and confirm the artwork was checked outside the system.
+model ProductionJob {
+  id           String    @id @default(uuid()) @db.Uuid
+  number       String    @unique
+  orderId      String    @map("order_id") @db.Uuid
+  order        Order     @relation(fields: [orderId], references: [id], onDelete: Restrict)
+  orderItemId  String    @unique @map("order_item_id") @db.Uuid
+  orderItem    OrderItem @relation(fields: [orderItemId], references: [id], onDelete: Restrict)
+  status       JobStatus @default(QUEUED)
+  /// Machine or station, as free text (e.g. a press name).
+  station      String?
+  dueOn        DateTime? @map("due_on") @db.Date
+  /// Manual-start confirmation: who confirmed the artwork was checked, and any note.
+  artworkNote  String?   @map("artwork_note")
+  startedById  String    @map("started_by_id") @db.Uuid
+  /// True when the order was unpaid and went ahead on the company's approved credit terms.
+  onCredit     Boolean   @default(false) @map("on_credit")
+  qcChecklist  Json?     @map("qc_checklist")
+  qcNotes      String?   @map("qc_notes")
+  qcFailCount  Int       @default(0) @map("qc_fail_count")
+  qcPassedById String?   @map("qc_passed_by_id") @db.Uuid
+  qcPassedAt   DateTime? @map("qc_passed_at")
+  createdAt    DateTime  @default(now()) @map("created_at")
+  updatedAt    DateTime  @updatedAt @map("updated_at")
+
+  @@index([status])
+  @@index([orderId])
+  @@map("production_jobs")
+}
+
+enum ShipmentStatus {
+  PACKED
+  DISPATCHED
+  DELIVERED
+}
+
+/// A consignment for all or part of an order (AD-SHP-01/02). Courier and AWB are typed in by hand in Release 1 (D-06b).
+model Shipment {
+  id           String         @id @default(uuid()) @db.Uuid
+  number       String         @unique
+  orderId      String         @map("order_id") @db.Uuid
+  order        Order          @relation(fields: [orderId], references: [id], onDelete: Restrict)
+  status       ShipmentStatus @default(PACKED)
+  carrier      String?
+  awb          String?
+  trackingUrl  String?        @map("tracking_url")
+  notes        String?
+  createdById  String         @map("created_by_id") @db.Uuid
+  createdAt    DateTime       @default(now()) @map("created_at")
+  dispatchedAt DateTime?      @map("dispatched_at")
+  deliveredAt  DateTime?      @map("delivered_at")
+  items        ShipmentItem[]
+
+  @@index([orderId])
+  @@index([status])
+  @@map("shipments")
+}
+
+model ShipmentItem {
+  shipmentId  String    @map("shipment_id") @db.Uuid
+  shipment    Shipment  @relation(fields: [shipmentId], references: [id], onDelete: Cascade)
+  orderItemId String    @map("order_item_id") @db.Uuid
+  orderItem   OrderItem @relation(fields: [orderItemId], references: [id], onDelete: Restrict)
+  quantity    Int
+
+  @@id([shipmentId, orderItemId])
+  @@index([orderItemId])
+  @@map("shipment_items")
 }

@@ -31,6 +31,11 @@ export default function setup() {
       "DELETE FROM quote_sequences;",
       "DELETE FROM company_members;",
       "DELETE FROM companies;",
+      // Operations fixtures: jobs and shipments.
+      "DELETE FROM shipment_items;",
+      "DELETE FROM shipments;",
+      "DELETE FROM production_jobs;",
+      "DELETE FROM counters;",
       "DELETE FROM payment_events;",
       "DELETE FROM refunds;",
       "DELETE FROM payments;",

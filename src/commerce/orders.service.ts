@@ -366,7 +366,7 @@ export class OrdersService {
 
   private paymentLabel(order: FullOrder) {
     if (order.refunds.some((r) => r.status === "PROCESSED")) return "REFUNDED";
-    if (order.refunds.length) return "REFUND_REQUESTED";
+    if (order.refunds.some((r) => r.status !== "REJECTED")) return "REFUND_REQUESTED";
     if (order.paidAt) return "PAID";
     const last = order.payments[order.payments.length - 1];
     if (last?.status === "FAILED") return "FAILED";
@@ -484,7 +484,7 @@ export class OrdersService {
         placedAt: o.placedAt,
         payment: o.refunds.some((r) => r.status === "PROCESSED")
           ? "REFUNDED"
-          : o.refunds.length
+          : o.refunds.some((r) => r.status !== "REJECTED")
             ? "REFUND_REQUESTED"
             : o.paidAt
               ? "PAID"

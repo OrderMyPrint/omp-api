@@ -558,9 +558,12 @@ enum PaymentStatus {
   FAILED
 }
 
+/// REQUESTED → APPROVED → PROCESSED (money sent back, reference recorded), or REQUESTED → REJECTED.
 enum RefundStatus {
   REQUESTED
+  APPROVED
   PROCESSED
+  REJECTED
 }
 
 /// Yearly order-number counter (OMP-2026-000001).
@@ -708,8 +711,19 @@ model Refund {
   requestedById String?      @map("requested_by_id") @db.Uuid
   createdAt     DateTime     @default(now()) @map("created_at")
   processedAt   DateTime?    @map("processed_at")
+  approvedById  String?      @map("approved_by_id") @db.Uuid
+  approvedAt    DateTime?    @map("approved_at")
+  rejectedById  String?      @map("rejected_by_id") @db.Uuid
+  rejectedAt    DateTime?    @map("rejected_at")
+  rejectReason  String?      @map("reject_reason")
+  processedById String?      @map("processed_by_id") @db.Uuid
+  /// How the money went back, e.g. "Original payment method" or "Bank transfer".
+  method        String?
+  /// Gateway refund id or bank transfer reference (UTR).
+  reference     String?
 
   @@index([orderId])
+  @@index([status, createdAt])
   @@map("refunds")
 }
 

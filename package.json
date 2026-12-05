@@ -37,7 +37,8 @@
   },
   "overrides": {
     "multer": "2.5.0",
-    "deepmerge-ts": "8.0.2"
+    "deepmerge-ts": "8.0.2",
+    "effect": "3.22.5"
   },
   "scripts": {
     "build": "prisma generate && tsc -p tsconfig.build.json",

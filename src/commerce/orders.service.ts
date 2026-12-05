@@ -12,6 +12,7 @@ import {
   type VerifiedPaymentEvent,
 } from "../providers/providers";
 import { CartService, specOf } from "./cart.service";
+import { CouponsService } from "./coupons.service";
 import type { CustomerContext } from "./customer-auth";
 
 const TX = { timeout: 20_000, maxWait: 10_000 };
@@ -63,6 +64,7 @@ export class OrdersService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly cart: CartService,
+    private readonly coupons: CouponsService,
     private readonly audit: AuditService,
     @Optional() @Inject(PAYMENT_PROVIDERS) private readonly providers: PaymentProvider[] = [],
   ) {}
@@ -117,15 +119,23 @@ export class OrdersService {
       throw new ProblemException(409, "CART_INVALID", "Some items can't be ordered as they are", undefined, {
         problems,
       });
-    const totals = this.cart.view(lines);
-    if (totals.total !== new Decimal(input.expectedTotal).toFixed(2))
-      throw new ProblemException(
+    const cartRow = await this.prisma.cart.findUnique({ where: { id: cartId } });
+    const expected = new Decimal(input.expectedTotal).toFixed(2);
+    const priceChanged = (t: { total: string; subtotal: string; discount: string; gst: string }, why?: string) =>
+      new ProblemException(
         409,
         "PRICE_CHANGED",
         "Prices have changed since you reviewed your order",
-        "Check the new total and place the order again.",
-        { total: totals.total, subtotal: totals.subtotal, gst: totals.gst },
+        why
+          ? `${why}. Check the new total and place the order again.`
+          : "Check the new total and place the order again.",
+        { total: t.total, subtotal: t.subtotal, discount: t.discount, gst: t.gst },
       );
+    {
+      const coupon = await this.cart.couponFor(cartRow?.couponCode ?? null, lines, customer.user.id);
+      const t = this.cart.totals(lines, coupon);
+      if (t.total !== expected) throw priceChanged(t, coupon && !coupon.ok ? coupon.message : undefined);
+    }
 
     const shipping = input.shippingAddress ?? input.billingAddress;
     if (input.email) {
@@ -135,6 +145,13 @@ export class OrdersService {
       if (clash) throw new ProblemException(409, "EMAIL_IN_USE", "This email is used by another account");
     }
     const order = await this.prisma.$transaction(async (tx) => {
+      // Re-check the coupon under a row lock, so usage limits hold when checkouts race.
+      const code = cartRow?.couponCode ?? null;
+      if (code) await this.coupons.lock(tx, code);
+      const coupon = await this.cart.couponFor(code, lines, customer.user.id, tx);
+      const totals = this.cart.totals(lines, coupon);
+      if (totals.total !== expected) throw priceChanged(totals, coupon && !coupon.ok ? coupon.message : undefined);
+      const applied = coupon?.ok ? coupon : null;
       await tx.user.update({
         where: { id: customer.user.id },
         data: { name: input.name, ...(input.email ? { email: input.email.toLowerCase() } : {}) },
@@ -152,34 +169,60 @@ export class OrdersService {
           companyName: input.companyName ?? null,
           placeOfSupplyState: shipping.state,
           subtotal: totals.subtotal,
+          discountTotal: totals.discount,
           taxTotal: totals.gst,
           grandTotal: totals.total,
+          couponCode: applied?.code ?? null,
           items: {
-            create: lines.map((l) => ({
-              productId: l.product!.row.id,
-              productName: l.product!.row.name,
-              specSnapshot: specOf(l.product!, l.item.configuration) as Prisma.InputJsonValue,
-              priceSnapshot: {
-                lines: l.result!.lines,
-                subtotal: l.result!.subtotal,
+            create: lines.map((l) => {
+              const adj = totals.perLine.get(l.item.id) ?? { discount: "0.00", gst: l.result!.gst! };
+              const lineTotal = new Decimal(l.result!.subtotal!).minus(adj.discount).plus(adj.gst).toFixed(2);
+              return {
+                productId: l.product!.row.id,
+                productName: l.product!.row.name,
+                specSnapshot: specOf(l.product!, l.item.configuration) as Prisma.InputJsonValue,
+                priceSnapshot: {
+                  lines: l.result!.lines,
+                  subtotal: l.result!.subtotal,
+                  gstRate: l.result!.gstRate,
+                  gst: l.result!.gst,
+                  total: l.result!.total,
+                  configuration: l.item.configuration,
+                  ...(applied
+                    ? { coupon: { code: applied.code, discount: adj.discount, gst: adj.gst, total: lineTotal } }
+                    : {}),
+                } as Prisma.InputJsonValue,
+                pricingVersionId: l.product!.pricingVersionId,
+                quantity: l.result!.quantity,
+                unitPrice: l.result!.unitPrice!,
+                lineSubtotal: l.result!.subtotal!,
+                discountAmount: adj.discount,
                 gstRate: l.result!.gstRate,
-                gst: l.result!.gst,
-                total: l.result!.total,
-                configuration: l.item.configuration,
-              } as Prisma.InputJsonValue,
-              pricingVersionId: l.product!.pricingVersionId,
-              quantity: l.result!.quantity,
-              unitPrice: l.result!.unitPrice!,
-              lineSubtotal: l.result!.subtotal!,
-              gstRate: l.result!.gstRate,
-              taxAmount: l.result!.gst!,
-              lineTotal: l.result!.total!,
-            })),
+                taxAmount: adj.gst,
+                lineTotal,
+              };
+            }),
           },
         },
       });
-      await this.event(tx, created.id, "order.placed", "Order placed", { kind: "customer", id: customer.user.id });
+      if (applied)
+        await tx.couponRedemption.create({
+          data: {
+            couponId: applied.coupon.id,
+            orderId: created.id,
+            userId: customer.user.id,
+            amount: applied.discount,
+          },
+        });
+      await this.event(
+        tx,
+        created.id,
+        "order.placed",
+        applied ? `Order placed · coupon ${applied.code} (−₹${applied.discount})` : "Order placed",
+        { kind: "customer", id: customer.user.id },
+      );
       await tx.cartItem.deleteMany({ where: { cartId } });
+      await tx.cart.update({ where: { id: cartId }, data: { couponCode: null } });
       return created;
     }, TX);
     return this.customerOrder(customer, order.orderNumber);
@@ -393,6 +436,7 @@ export class OrdersService {
       gstin: order.gstin,
       companyName: order.companyName,
       placeOfSupplyState: order.placeOfSupplyState,
+      couponCode: order.couponCode,
       totals: {
         subtotal: money(order.subtotal),
         discount: money(order.discountTotal),
@@ -408,6 +452,7 @@ export class OrdersService {
         pricingVersionId: i.pricingVersionId,
         quantity: i.quantity,
         unitPrice: new Decimal(i.unitPrice.toString()).toFixed(2),
+        discount: money(i.discountAmount),
         lineTotal: money(i.lineTotal),
         gstRate: i.gstRate.toFixed(2),
         status: i.status,

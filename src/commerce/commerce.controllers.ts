@@ -168,8 +168,8 @@ export class CartController {
   @Header("Cache-Control", "no-store")
   @ApiOperation({ summary: "The cart, re-priced with live pricing; changed prices are flagged" })
   async get(@Req() req: Request) {
-    const cart = await this.cart.find(req, await this.who(req));
-    return this.cart.view(cart ? await this.cart.priceLines(cart.id) : []);
+    const customer = await this.who(req);
+    return this.cart.summary(await this.cart.find(req, customer), customer);
   }
 
   @Post("items")
@@ -181,27 +181,50 @@ export class CartController {
       .strict()
       .parse(body);
     const { productSlug, ...config } = input;
-    const cart = await this.cart.findOrCreate(req, res, await this.who(req));
+    const customer = await this.who(req);
+    const cart = await this.cart.findOrCreate(req, res, customer);
     await this.cart.addItem(cart.id, productSlug, config);
-    return this.cart.view(await this.cart.priceLines(cart.id));
+    return this.cart.summary(cart, customer);
   }
 
   @Patch("items/:id")
   @ApiOperation({ summary: "Change the quantity (or sizes) of a line" })
   async update(@Param("id") id: string, @Body() body: unknown, @Req() req: Request) {
     const patch = z.object({ quantity: count.optional(), sizes: configuration.shape.sizes }).strict().parse(body);
-    const cart = await this.cart.find(req, await this.who(req));
+    const customer = await this.who(req);
+    const cart = await this.cart.find(req, customer);
     if (!cart) throw new ProblemException(404, "NOT_FOUND", "Cart item not found");
     await this.cart.updateItem(cart.id, uuid.parse(id), patch);
-    return this.cart.view(await this.cart.priceLines(cart.id));
+    return this.cart.summary(cart, customer);
   }
 
   @Delete("items/:id")
   async remove(@Param("id") id: string, @Req() req: Request) {
-    const cart = await this.cart.find(req, await this.who(req));
+    const customer = await this.who(req);
+    const cart = await this.cart.find(req, customer);
     if (!cart) throw new ProblemException(404, "NOT_FOUND", "Cart item not found");
     await this.cart.removeItem(cart.id, uuid.parse(id));
-    return this.cart.view(await this.cart.priceLines(cart.id));
+    return this.cart.summary(cart, customer);
+  }
+
+  @Post("coupon")
+  @HttpCode(200)
+  @Throttle({ default: { limit: 10, ttl: 60_000 } })
+  @ApiOperation({ summary: "Apply a coupon code (checked on the server; 422 COUPON_INVALID with the reason)" })
+  async applyCoupon(@Body() body: unknown, @Req() req: Request) {
+    const { code } = z
+      .object({ code: z.string().trim().min(1, "Enter a coupon code").max(30) })
+      .strict()
+      .parse(body);
+    const customer = await this.who(req);
+    return this.cart.applyCoupon(await this.cart.find(req, customer), code, customer);
+  }
+
+  @Delete("coupon")
+  @ApiOperation({ summary: "Remove the coupon from the cart" })
+  async removeCoupon(@Req() req: Request) {
+    const customer = await this.who(req);
+    return this.cart.removeCoupon(await this.cart.find(req, customer), customer);
   }
 }
 

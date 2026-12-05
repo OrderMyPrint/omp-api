@@ -42,6 +42,7 @@ model Category {
   createdAt DateTime  @default(now()) @map("created_at")
   updatedAt DateTime  @updatedAt @map("updated_at")
   products  Product[]
+  coupons   Coupon[]
 
   @@map("categories")
 }
@@ -94,6 +95,7 @@ model Product {
   optionRules       OptionRule[]
   cartItems         CartItem[]
   orderItems        OrderItem[]
+  coupons           Coupon[]
 
   @@index([categoryId])
   @@map("products")
@@ -207,34 +209,35 @@ enum StaffStatus {
 }
 
 model User {
-  id               String            @id @default(uuid()) @db.Uuid
-  kind             UserKind
+  id                String             @id @default(uuid()) @db.Uuid
+  kind              UserKind
   /// Stored lower-case. Required for staff (check constraint).
-  email            String?           @unique
-  phoneE164        String?           @unique @map("phone_e164")
-  name             String
-  passwordHash     String?           @map("password_hash")
+  email             String?            @unique
+  phoneE164         String?            @unique @map("phone_e164")
+  name              String
+  passwordHash      String?            @map("password_hash")
   /// AES-256-GCM encrypted base32 secret (STAFF_SECRET_KEY). Set but not enabled during enrolment.
-  totpSecretEnc    String?           @map("totp_secret_enc")
-  totpEnabledAt    DateTime?         @map("totp_enabled_at")
+  totpSecretEnc     String?            @map("totp_secret_enc")
+  totpEnabledAt     DateTime?          @map("totp_enabled_at")
   /// Last accepted TOTP time-step; a code is never accepted twice (replay protection).
-  totpLastStep     Int?              @map("totp_last_step")
-  staffStatus      StaffStatus?      @map("staff_status")
-  roleId           String?           @map("role_id") @db.Uuid
-  role             Role?             @relation(fields: [roleId], references: [id], onDelete: Restrict)
-  failedLogins     Int               @default(0) @map("failed_logins")
-  lockedUntil      DateTime?         @map("locked_until")
-  lastActiveAt     DateTime?         @map("last_active_at")
-  createdAt        DateTime          @default(now()) @map("created_at")
-  updatedAt        DateTime          @updatedAt @map("updated_at")
-  sessions         StaffSession[]
-  customerSessions CustomerSession[]
-  cart             Cart?
-  orders           Order[]
-  invitations      StaffInvitation[] @relation("InvitedUser")
-  companies        CompanyMember[]
-  quotesAsCustomer Quote[]           @relation("QuoteCustomer")
-  quotesAssigned   Quote[]           @relation("QuoteAssignee")
+  totpLastStep      Int?               @map("totp_last_step")
+  staffStatus       StaffStatus?       @map("staff_status")
+  roleId            String?            @map("role_id") @db.Uuid
+  role              Role?              @relation(fields: [roleId], references: [id], onDelete: Restrict)
+  failedLogins      Int                @default(0) @map("failed_logins")
+  lockedUntil       DateTime?          @map("locked_until")
+  lastActiveAt      DateTime?          @map("last_active_at")
+  createdAt         DateTime           @default(now()) @map("created_at")
+  updatedAt         DateTime           @updatedAt @map("updated_at")
+  sessions          StaffSession[]
+  customerSessions  CustomerSession[]
+  cart              Cart?
+  orders            Order[]
+  invitations       StaffInvitation[]  @relation("InvitedUser")
+  companies         CompanyMember[]
+  quotesAsCustomer  Quote[]            @relation("QuoteCustomer")
+  quotesAssigned    Quote[]            @relation("QuoteAssignee")
+  couponRedemptions CouponRedemption[]
 
   @@index([roleId])
   @@map("users")
@@ -506,13 +509,15 @@ model CustomerSession {
 
 /// A guest cart is found by its cookie token; a signed-in cart by its user. Guest carts merge on sign-in.
 model Cart {
-  id        String     @id @default(uuid()) @db.Uuid
-  tokenHash String?    @unique @map("token_hash")
-  userId    String?    @unique @map("user_id") @db.Uuid
-  user      User?      @relation(fields: [userId], references: [id], onDelete: Cascade)
-  createdAt DateTime   @default(now()) @map("created_at")
-  updatedAt DateTime   @updatedAt @map("updated_at")
-  items     CartItem[]
+  id         String     @id @default(uuid()) @db.Uuid
+  tokenHash  String?    @unique @map("token_hash")
+  userId     String?    @unique @map("user_id") @db.Uuid
+  user       User?      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  createdAt  DateTime   @default(now()) @map("created_at")
+  updatedAt  DateTime   @updatedAt @map("updated_at")
+  /// Coupon the customer applied; re-checked on every view and at checkout.
+  couponCode String?    @map("coupon_code")
+  items      CartItem[]
 
   @@map("carts")
 }
@@ -575,40 +580,43 @@ model OrderSequence {
 }
 
 model Order {
-  id                 String          @id @default(uuid()) @db.Uuid
-  orderNumber        String          @unique @map("order_number")
-  userId             String          @map("user_id") @db.Uuid
-  user               User            @relation(fields: [userId], references: [id], onDelete: Restrict)
-  status             OrderStatus     @default(AWAITING_PAYMENT)
+  id                 String            @id @default(uuid()) @db.Uuid
+  orderNumber        String            @unique @map("order_number")
+  userId             String            @map("user_id") @db.Uuid
+  user               User              @relation(fields: [userId], references: [id], onDelete: Restrict)
+  status             OrderStatus       @default(AWAITING_PAYMENT)
   /// Client-supplied key so a retried "Place order" never creates a second order.
-  idempotencyKey     String          @map("idempotency_key")
+  idempotencyKey     String            @map("idempotency_key")
   /// {name, phone, email}
   contact            Json
-  billingAddress     Json            @map("billing_address")
-  shippingAddress    Json            @map("shipping_address")
+  billingAddress     Json              @map("billing_address")
+  shippingAddress    Json              @map("shipping_address")
   gstin              String?
-  companyName        String?         @map("company_name")
-  placeOfSupplyState String          @map("place_of_supply_state")
-  subtotal           Decimal         @db.Decimal(12, 2)
-  discountTotal      Decimal         @default(0) @map("discount_total") @db.Decimal(12, 2)
-  shippingTotal      Decimal         @default(0) @map("shipping_total") @db.Decimal(12, 2)
-  taxTotal           Decimal         @map("tax_total") @db.Decimal(12, 2)
-  grandTotal         Decimal         @map("grand_total") @db.Decimal(12, 2)
-  currency           String          @default("INR")
-  onHold             Boolean         @default(false) @map("on_hold")
-  holdReason         String?         @map("hold_reason")
-  holdReviewOn       DateTime?       @map("hold_review_on")
-  cancelReason       String?         @map("cancel_reason")
-  cancelledAt        DateTime?       @map("cancelled_at")
-  placedAt           DateTime        @default(now()) @map("placed_at")
-  paidAt             DateTime?       @map("paid_at")
-  updatedAt          DateTime        @updatedAt @map("updated_at")
+  companyName        String?           @map("company_name")
+  placeOfSupplyState String            @map("place_of_supply_state")
+  subtotal           Decimal           @db.Decimal(12, 2)
+  discountTotal      Decimal           @default(0) @map("discount_total") @db.Decimal(12, 2)
+  shippingTotal      Decimal           @default(0) @map("shipping_total") @db.Decimal(12, 2)
+  taxTotal           Decimal           @map("tax_total") @db.Decimal(12, 2)
+  grandTotal         Decimal           @map("grand_total") @db.Decimal(12, 2)
+  currency           String            @default("INR")
+  onHold             Boolean           @default(false) @map("on_hold")
+  holdReason         String?           @map("hold_reason")
+  holdReviewOn       DateTime?         @map("hold_review_on")
+  cancelReason       String?           @map("cancel_reason")
+  cancelledAt        DateTime?         @map("cancelled_at")
+  placedAt           DateTime          @default(now()) @map("placed_at")
+  paidAt             DateTime?         @map("paid_at")
+  updatedAt          DateTime          @updatedAt @map("updated_at")
   items              OrderItem[]
   events             OrderEvent[]
   payments           Payment[]
   refunds            Refund[]
   jobs               ProductionJob[]
   shipments          Shipment[]
+  /// Coupon used (code as typed at checkout); the redemption row links the coupon.
+  couponCode         String?           @map("coupon_code")
+  couponRedemption   CouponRedemption?
 
   @@unique([userId, idempotencyKey])
   @@index([status, placedAt])
@@ -631,6 +639,8 @@ model OrderItem {
   quantity         Int
   unitPrice        Decimal         @map("unit_price") @db.Decimal(12, 4)
   lineSubtotal     Decimal         @map("line_subtotal") @db.Decimal(12, 2)
+  /// Share of the order's coupon discount; GST is charged on lineSubtotal − discount.
+  discountAmount   Decimal         @default(0) @map("discount_amount") @db.Decimal(12, 2)
   gstRate          Decimal         @map("gst_rate") @db.Decimal(5, 2)
   taxAmount        Decimal         @map("tax_amount") @db.Decimal(12, 2)
   lineTotal        Decimal         @map("line_total") @db.Decimal(12, 2)
@@ -944,4 +954,66 @@ model ShipmentItem {
   @@id([shipmentId, orderItemId])
   @@index([orderItemId])
   @@map("shipment_items")
+}
+
+// ------------------------------------------------------------------ coupons (AD-CPN-01)
+
+enum CouponType {
+  PERCENT
+  FIXED
+}
+
+enum CouponScope {
+  ALL
+  CATEGORY
+  PRODUCT
+}
+
+/// A discount code, checked on the server at cart and checkout. The discount comes off the
+/// pre-tax subtotal of the items in scope (catalogue doc §4.3), then GST is charged.
+model Coupon {
+  id               String             @id @default(uuid()) @db.Uuid
+  /// Stored upper-case; customers may type any case.
+  code             String             @unique
+  type             CouponType
+  /// Percent (0–100] for PERCENT, rupees for FIXED.
+  value            Decimal            @db.Decimal(12, 2)
+  scope            CouponScope        @default(ALL)
+  categoryId       String?            @map("category_id") @db.Uuid
+  category         Category?          @relation(fields: [categoryId], references: [id], onDelete: Restrict)
+  productId        String?            @map("product_id") @db.Uuid
+  product          Product?           @relation(fields: [productId], references: [id], onDelete: Restrict)
+  /// Minimum pre-tax cart subtotal.
+  minSubtotal      Decimal?           @map("min_subtotal") @db.Decimal(12, 2)
+  /// Cap on a percentage discount.
+  maxDiscount      Decimal?           @map("max_discount") @db.Decimal(12, 2)
+  /// Total redemptions allowed (orders that aren't cancelled); null = no limit.
+  maxUses          Int?               @map("max_uses")
+  perCustomerLimit Int?               @map("per_customer_limit")
+  startsAt         DateTime?          @map("starts_at")
+  endsAt           DateTime?          @map("ends_at")
+  active           Boolean            @default(true)
+  notes            String?
+  createdById      String             @map("created_by_id") @db.Uuid
+  createdAt        DateTime           @default(now()) @map("created_at")
+  updatedAt        DateTime           @updatedAt @map("updated_at")
+  redemptions      CouponRedemption[]
+
+  @@map("coupons")
+}
+
+model CouponRedemption {
+  id        String   @id @default(uuid()) @db.Uuid
+  couponId  String   @map("coupon_id") @db.Uuid
+  coupon    Coupon   @relation(fields: [couponId], references: [id], onDelete: Restrict)
+  orderId   String   @unique @map("order_id") @db.Uuid
+  order     Order    @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  userId    String   @map("user_id") @db.Uuid
+  user      User     @relation(fields: [userId], references: [id], onDelete: Restrict)
+  amount    Decimal  @db.Decimal(12, 2)
+  createdAt DateTime @default(now()) @map("created_at")
+
+  @@index([couponId])
+  @@index([couponId, userId])
+  @@map("coupon_redemptions")
 }

@@ -22,6 +22,7 @@ export default function setup() {
       "DELETE FROM faq_topics;",
       "DELETE FROM media_assets;",
       "DELETE FROM redirects;",
+      "DELETE FROM business_settings;",
       // Catalogue admin fixtures: drafts, test categories and visibility (the seed resets the rest).
       // Commerce fixtures: customers, carts and orders from earlier runs.
       // Sales fixtures: quotations and company accounts.

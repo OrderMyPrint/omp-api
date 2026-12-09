@@ -7,6 +7,7 @@ import { CommerceModule } from "./commerce/commerce.module";
 import { ContentModule } from "./content/content.module";
 import { FinanceModule } from "./finance/finance.module";
 import { HealthController } from "./health/health.controller";
+import { InsightsModule } from "./insights/insights.module";
 import { OperationsModule } from "./operations/operations.module";
 import { PricingModule } from "./pricing/pricing.module";
 import { PrismaModule } from "./prisma/prisma.module";
@@ -30,6 +31,7 @@ import { SalesModule } from "./sales/sales.module";
     SalesModule,
     OperationsModule,
     FinanceModule,
+    InsightsModule,
   ],
   controllers: [HealthController],
   providers: [{ provide: APP_GUARD, useClass: ThrottlerGuard }],

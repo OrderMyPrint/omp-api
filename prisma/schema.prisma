@@ -1017,3 +1017,16 @@ model CouponRedemption {
   @@index([couponId, userId])
   @@map("coupon_redemptions")
 }
+
+// ------------------------------------------------------------------ business settings (AD-SET-01)
+
+/// One row ("business"): legal name, GSTIN, registered address, grievance officer. Edited in admin Settings
+/// (settings.write + step-up, audited). Values are entered by the business; nothing is pre-filled.
+model BusinessSettings {
+  id          String   @id @default("business")
+  data        Json
+  updatedById String?  @map("updated_by_id") @db.Uuid
+  updatedAt   DateTime @updatedAt @map("updated_at")
+
+  @@map("business_settings")
+}

@@ -269,7 +269,20 @@ const navLink = z
     mobile: z.boolean().default(true),
   })
   .strict();
+/** One item of the one-row header menu: a link, or the Categories dropdown (built from the catalogue). */
+const mainItem = z.discriminatedUnion("kind", [
+  navLink.extend({ kind: z.literal("link") }).strict(),
+  z.object({ kind: z.literal("categories"), label: text(60).min(1), mobile: z.boolean().default(true) }).strict(),
+]);
 export const navigationSchemas = {
+  /** Header menu (docs/approvals/header-menu-approval.md). */
+  main: z
+    .object({ items: z.array(mainItem).min(1).max(8) })
+    .strict()
+    .refine((m) => m.items.filter((i) => i.kind === "categories").length <= 1, {
+      message: "Only one Categories dropdown",
+      path: ["items"],
+    }),
   utility: z.object({ links: z.array(navLink).max(10) }).strict(),
   categoryBar: z.object({ categorySlugs: z.array(slug).max(12), quote: navLink.optional() }).strict(),
   footer: z
@@ -277,6 +290,25 @@ export const navigationSchemas = {
     .strict(),
 } as const;
 export type MenuKey = keyof typeof navigationSchemas;
+
+const path = (label: string, p: string) => ({
+  kind: "link" as const,
+  label,
+  link: { kind: "path" as const, path: p },
+  newTab: false,
+  mobile: true,
+});
+/** Used until staff save and publish their own header menu. */
+export const DEFAULT_MAIN_MENU = navigationSchemas.main.parse({
+  items: [
+    path("Home", "/"),
+    path("Shop all", "/products"),
+    { kind: "categories", label: "Categories" },
+    path("Bulk quotes", "/quote"),
+    path("About us", "/about"),
+    path("Contact", "/help/contact"),
+  ],
+});
 export const MENU_KEYS = Object.keys(navigationSchemas) as MenuKey[];
 
 // --------------------------------------------------------------- site settings

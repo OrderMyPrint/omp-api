@@ -80,6 +80,19 @@ describe("published content (storefront)", () => {
       "/help",
     ]);
     expect(nav.categoryBar.categories).toHaveLength(4);
+    // One-row header menu: the default until staff publish their own; Categories lists products per category.
+    expect(nav.main.map((i: { label: string }) => i.label)).toEqual([
+      "Home",
+      "Shop all",
+      "Categories",
+      "Bulk quotes",
+      "About us",
+      "Contact",
+    ]);
+    const dropdown = nav.main.find((i: { kind: string }) => i.kind === "categories");
+    expect(dropdown.categories).toHaveLength(4);
+    expect(dropdown.categories[0].products.length).toBeGreaterThan(0);
+    expect(dropdown.categories[0].products[0].href).toMatch(/^\/products\//);
     expect(nav.categoryBar.quote).toMatchObject({ label: "Get a bulk quote", href: "/quote" });
     expect(nav.footer.map((c: { title: string }) => c.title)).toEqual(["Shop", "Help", "Company", "Policies"]);
     expect(nav.footer[0].links[0]).toMatchObject({ label: "Visiting Cards", href: "/products/visiting-cards" });
@@ -298,6 +311,20 @@ describe("media, settings and redirects", () => {
       key: string;
       draft: { links: unknown[] };
     }[];
+    // The header menu is offered with its default; only one Categories dropdown is allowed.
+    const main = menus.find((m) => m.key === "main")! as unknown as { draft: { items: { label: string }[] } };
+    expect(main.draft.items).toHaveLength(6);
+    await put(owner, "/api/v1/admin/content/navigation/main", {
+      draft: {
+        items: [
+          { kind: "categories", label: "A" },
+          { kind: "categories", label: "B" },
+        ],
+      },
+    }).expect(400);
+    await put(owner, "/api/v1/admin/content/navigation/main", {
+      draft: { items: [...main.draft.items.slice(0, 5)] },
+    }).expect(200);
     const utility = menus.find((m) => m.key === "utility")!;
     const draft = {
       links: [
@@ -309,6 +336,7 @@ describe("media, settings and redirects", () => {
     await post(owner, "/api/v1/admin/content/navigation/publish").expect(200);
     const nav = (await request(http).get("/api/v1/content/navigation").expect(200)).body;
     expect(nav.utility.at(-1)).toMatchObject({ label: "About us", href: "/about" });
+    expect(nav.main.map((i: { label: string }) => i.label)).not.toContain("Contact");
     const audit = (await owner.agent.get("/api/v1/admin/audit?limit=100").expect(200)).body.items.map(
       (i: { action: string }) => i.action,
     );

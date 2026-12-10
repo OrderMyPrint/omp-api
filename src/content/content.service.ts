@@ -8,6 +8,7 @@ import { PrismaService } from "../prisma/prisma.service";
 import {
   MENU_KEYS,
   navigationSchemas,
+  DEFAULT_MAIN_MENU,
   pageDocumentSchema,
   siteSettingsSchema,
   type Block,
@@ -246,13 +247,37 @@ export class ContentService {
     const utility = docs.utility ? navigationSchemas.utility.parse(docs.utility) : { links: [] };
     const bar = docs.categoryBar ? navigationSchemas.categoryBar.parse(docs.categoryBar) : { categorySlugs: [] };
     const footer = docs.footer ? navigationSchemas.footer.parse(docs.footer) : { columns: [] };
+    const main = docs.main ? navigationSchemas.main.parse(docs.main) : DEFAULT_MAIN_MENU;
+    const categories = bar.categorySlugs
+      .map((s) => l.categories.get(s))
+      .filter(Boolean)
+      .map((c) => ({ slug: c!.slug, name: c!.name, href: `/category/${c!.slug}` }));
+    // The Categories dropdown lists each category's visible products, as the catalogue orders them.
+    const products = main.items.some((i) => i.kind === "categories") ? await this.catalogue.products({}) : [];
     return {
+      main: main.items
+        .map((i) =>
+          i.kind === "categories"
+            ? {
+                kind: "categories" as const,
+                label: i.label,
+                mobile: i.mobile,
+                categories: categories.map((c) => ({
+                  ...c,
+                  products: products
+                    .filter((p) => p.category.slug === c.slug)
+                    .map((p) => ({ name: p.name, href: `/products/${p.slug}` })),
+                })),
+              }
+            : (() => {
+                const [resolved] = links([i]);
+                return resolved ? { kind: "link" as const, ...resolved } : null;
+              })(),
+        )
+        .filter(Boolean),
       utility: links(utility.links),
       categoryBar: {
-        categories: bar.categorySlugs
-          .map((s) => l.categories.get(s))
-          .filter(Boolean)
-          .map((c) => ({ slug: c!.slug, name: c!.name, href: `/category/${c!.slug}` })),
+        categories,
         quote: bar.quote ? (links([bar.quote])[0] ?? null) : null,
       },
       footer: footer.columns.map((c) => ({ title: c.title, links: links(c.links) })),
@@ -541,6 +566,16 @@ export class ContentService {
 
   async menus() {
     const rows = await this.prisma.navigationMenu.findMany({ orderBy: { key: "asc" } });
+    // The header menu starts from the default until staff save their own.
+    if (!rows.some((r) => r.key === "main"))
+      rows.unshift({
+        id: "default-main",
+        key: "main",
+        draft: DEFAULT_MAIN_MENU,
+        published: null,
+        publishedAt: null,
+        updatedAt: new Date(),
+      } as (typeof rows)[number]);
     return rows.map((r) => ({
       key: r.key,
       draft: r.draft,

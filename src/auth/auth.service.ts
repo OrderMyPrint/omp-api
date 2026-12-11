@@ -205,6 +205,97 @@ export class AuthService {
     await this.audit.record({ ...ctx, actorId: staff.user.id }, "logout", { type: "user", id: staff.user.id });
   }
 
+  /**
+   * "Forgot password" without email: the person proves it's them with their email and a fresh code from their
+   * authenticator, then chooses a new password. Every session is signed out. Wrong codes count towards lockout.
+   */
+  async resetPasswordWithCode(emailInput: string, code: string, password: string, ctx: AuditContext) {
+    const email = normaliseEmail(emailInput);
+    const problem = validatePassword(password, email);
+    if (problem) throw new ProblemException(400, "PASSWORD_WEAK", "Choose a stronger password", problem);
+    const invalid = () =>
+      new ProblemException(
+        401,
+        "INVALID_RESET",
+        "Email or code is incorrect",
+        "Enter the email you sign in with and the current 6-digit code from your authenticator app.",
+      );
+    const user = await this.prisma.user.findUnique({ where: { email } });
+    if (!user || user.kind !== "STAFF" || user.staffStatus !== "ACTIVE" || !user.totpEnabledAt) throw invalid();
+    if (user.lockedUntil && user.lockedUntil > new Date())
+      throw new ProblemException(
+        429,
+        "ACCOUNT_LOCKED",
+        "Too many attempts",
+        "Try again in a few minutes or ask an Owner.",
+        {
+          retryAfter: user.lockedUntil.toISOString(),
+        },
+      );
+    let step: number;
+    try {
+      step = this.checkCode(user, code);
+    } catch {
+      await this.recordFailure(user, ctx, "password.reset_failed");
+      throw invalid();
+    }
+    const passwordHash = await this.hashPassword(password);
+    await this.prisma.$transaction(async (tx) => {
+      await tx.user.update({
+        where: { id: user.id },
+        data: { passwordHash, totpLastStep: step, failedLogins: 0, lockedUntil: null },
+      });
+      await tx.staffSession.updateMany({
+        where: { userId: user.id, revokedAt: null },
+        data: { revokedAt: new Date() },
+      });
+      await this.audit.record(
+        { ...ctx, actorId: user.id },
+        "staff.password_reset_self",
+        { type: "user", id: user.id },
+        undefined,
+        tx,
+      );
+    });
+    return { reset: true };
+  }
+
+  /** Signed in: change your own password with your current one. Your other sessions are signed out. */
+  async changePassword(staff: StaffContext, current: string, password: string, ctx: AuditContext) {
+    const { user, session } = staff;
+    const ok = user.passwordHash ? await argonVerify(user.passwordHash, current).catch(() => false) : false;
+    if (!ok) {
+      await this.recordFailure(user, ctx, "password.change_failed");
+      throw new ProblemException(401, "WRONG_PASSWORD", "Your current password is incorrect");
+    }
+    const problem = validatePassword(password, user.email ?? "");
+    if (problem) throw new ProblemException(400, "PASSWORD_WEAK", "Choose a stronger password", problem);
+    if (await argonVerify(user.passwordHash!, password).catch(() => false))
+      throw new ProblemException(
+        400,
+        "PASSWORD_UNCHANGED",
+        "Choose a different password",
+        "The new password is the same as the current one.",
+      );
+    const passwordHash = await this.hashPassword(password);
+    const now = new Date();
+    await this.prisma.$transaction(async (tx) => {
+      await tx.user.update({ where: { id: user.id }, data: { passwordHash, failedLogins: 0, lockedUntil: null } });
+      await tx.staffSession.updateMany({
+        where: { userId: user.id, revokedAt: null, id: { not: session.id } },
+        data: { revokedAt: now },
+      });
+      await this.audit.record(
+        { ...ctx, actorId: user.id },
+        "staff.password_changed",
+        { type: "user", id: user.id },
+        undefined,
+        tx,
+      );
+    });
+    return { changed: true };
+  }
+
   /** Accepts an invitation: sets the password and starts authenticator enrolment. */
   async acceptInvitation(token: string, password: string, ctx: AuditContext) {
     const invite = await this.prisma.staffInvitation.findUnique({

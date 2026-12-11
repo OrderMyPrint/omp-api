@@ -187,6 +187,46 @@ export class StaffService {
     return { reset: true };
   }
 
+  /**
+   * "Forgot password" handled by an Owner (or anyone with staff.manage): clears the person's password and
+   * authenticator, signs them out everywhere and returns a one-time link to hand to them. They choose a new
+   * password and set up their authenticator again, as with an invitation. Only an Owner can reset an Owner.
+   */
+  async resetPassword(actor: StaffContext, id: string, ctx: AuditContext) {
+    if (id === actor.user.id)
+      throw new ProblemException(409, "SELF_CHANGE_FORBIDDEN", "Use Change password for your own account");
+    return this.prisma.$transaction(async (tx) => {
+      const user = await tx.user.findFirst({ where: { id, kind: "STAFF" }, include: { role: true } });
+      if (!user) throw new ProblemException(404, "STAFF_NOT_FOUND", "Staff member not found");
+      if (user.staffStatus === "DEACTIVATED")
+        throw new ProblemException(409, "STAFF_DEACTIVATED", "Reactivate this person before resetting their password");
+      if (user.role?.key === OWNER_ROLE_KEY && actor.user.role?.key !== OWNER_ROLE_KEY)
+        throw new ProblemException(403, "OWNER_ONLY", "Only an Owner can reset an Owner’s password");
+      await tx.user.update({
+        where: { id },
+        data: {
+          staffStatus: "INVITED",
+          passwordHash: null,
+          totpSecretEnc: null,
+          totpEnabledAt: null,
+          totpLastStep: null,
+          failedLogins: 0,
+          lockedUntil: null,
+        },
+      });
+      await tx.staffSession.updateMany({ where: { userId: id, revokedAt: null }, data: { revokedAt: new Date() } });
+      const link = await this.auth.issueInvitation(id, actor.user.id, tx);
+      await this.audit.record(
+        { ...ctx, actorId: actor.user.id },
+        "staff.password_reset",
+        { type: "user", id },
+        { before: { status: user.staffStatus }, after: { status: "INVITED" } },
+        tx,
+      );
+      return { resetUrl: link.inviteUrl, expiresAt: link.expiresAt };
+    });
+  }
+
   async revokeSessions(actor: StaffContext, id: string, ctx: AuditContext) {
     const { count } = await this.prisma.staffSession.updateMany({
       where: { userId: id, revokedAt: null },

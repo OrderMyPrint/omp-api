@@ -73,6 +73,35 @@ export class AdminAuthController {
     return { ...rest, csrfToken: session.csrf };
   }
 
+  @Post("password/reset")
+  @HttpCode(200)
+  @Throttle({ default: { limit: 5, ttl: 60_000 } })
+  @ApiOperation({ summary: "Forgot password: email + authenticator code → new password (signs out every session)" })
+  resetPassword(@Body() body: unknown, @Req() req: Request) {
+    const input = z
+      .object({
+        email,
+        code: z.string().regex(/^\d{6}$/, "Enter the 6-digit code"),
+        password: z.string().min(1).max(128),
+      })
+      .strict()
+      .parse(body);
+    return this.auth.resetPasswordWithCode(input.email, input.code, input.password, ctxOf(req));
+  }
+
+  @Post("password")
+  @HttpCode(200)
+  @UseGuards(StaffGuard)
+  @Throttle({ default: { limit: 10, ttl: 60_000 } })
+  @ApiOperation({ summary: "Change your own password (signs out your other sessions)" })
+  changePassword(@Body() body: unknown, @Staff() staff: StaffContext, @Req() req: Request) {
+    const input = z
+      .object({ currentPassword: z.string().min(1).max(128), newPassword: z.string().min(1).max(128) })
+      .strict()
+      .parse(body);
+    return this.auth.changePassword(staff, input.currentPassword, input.newPassword, ctxOf(req));
+  }
+
   @Post("totp")
   @HttpCode(200)
   @UseGuards(StaffGuard)
@@ -177,6 +206,15 @@ export class AdminStaffController {
   @RequireStepUp()
   reset2fa(@Param("id") id: string, @Staff() actor: StaffContext, @Req() req: Request) {
     return this.staff.resetTwoFactor(actor, uuid.parse(id), ctxOf(req));
+  }
+
+  @Post("staff/:id/reset-password")
+  @HttpCode(200)
+  @RequirePermissions("staff.manage")
+  @RequireStepUp()
+  @ApiOperation({ summary: "Reset someone's password: clears password + authenticator, returns a one-time link" })
+  resetPassword(@Param("id") id: string, @Staff() actor: StaffContext, @Req() req: Request) {
+    return this.staff.resetPassword(actor, uuid.parse(id), ctxOf(req));
   }
 
   @Post("staff/:id/revoke-sessions")

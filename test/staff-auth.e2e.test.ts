@@ -228,6 +228,121 @@ describe("permissions", () => {
   });
 });
 
+describe("passwords", () => {
+  const NEW_PASSWORD = "a brand new sentence for admin";
+  const login = (email: string, password: string) =>
+    request(http).post("/api/v1/admin/auth/login").send({ email, password });
+
+  it("resets a forgotten password with email + authenticator code, and signs out every session", async () => {
+    const s = await signedInStaff("finance", "finance-forgot");
+    const wrongCode = await request(http)
+      .post("/api/v1/admin/auth/password/reset")
+      .send({ email: s.email, code: "000000", password: NEW_PASSWORD })
+      .expect(401);
+    const unknown = await request(http)
+      .post("/api/v1/admin/auth/password/reset")
+      .send({ email: `nobody-${run}@example.com`, code: "123456", password: NEW_PASSWORD })
+      .expect(401);
+    expect(wrongCode.body.code).toBe("INVALID_RESET");
+    expect(unknown.body.code).toBe("INVALID_RESET");
+    const weak = await request(http)
+      .post("/api/v1/admin/auth/password/reset")
+      .send({ email: s.email, code: nextCode(s.secret), password: "short" })
+      .expect(400);
+    expect(weak.body.code).toBe("PASSWORD_WEAK");
+
+    await request(http)
+      .post("/api/v1/admin/auth/password/reset")
+      .send({ email: s.email, code: nextCode(s.secret), password: NEW_PASSWORD })
+      .expect(200);
+    expect((await s.agent.get("/api/v1/admin/auth/me").expect(401)).body.code).toBe("UNAUTHENTICATED");
+    await login(s.email, PASSWORD).expect(401);
+    expect((await login(s.email, NEW_PASSWORD).expect(200)).body.next).toBe("totp");
+    const audit = await prisma.auditLog.findFirst({
+      where: { action: "staff.password_reset_self", targetId: s.userId },
+    });
+    expect(audit).not.toBeNull();
+  });
+
+  it("changes your own password with the current one and keeps this session", async () => {
+    const s = await signedInStaff("finance", "finance-change");
+    const other = request.agent(http);
+    const first = await other.post("/api/v1/admin/auth/login").send({ email: s.email, password: PASSWORD }).expect(200);
+    await other
+      .post("/api/v1/admin/auth/totp")
+      .set("x-csrf-token", first.body.csrfToken)
+      .send({ code: nextCode(s.secret) })
+      .expect(200);
+
+    const wrong = await s.agent
+      .post("/api/v1/admin/auth/password")
+      .set("x-csrf-token", s.csrf)
+      .send({ currentPassword: "not my password", newPassword: NEW_PASSWORD })
+      .expect(401);
+    expect(wrong.body.code).toBe("WRONG_PASSWORD");
+    const same = await s.agent
+      .post("/api/v1/admin/auth/password")
+      .set("x-csrf-token", s.csrf)
+      .send({ currentPassword: PASSWORD, newPassword: PASSWORD })
+      .expect(400);
+    expect(same.body.code).toBe("PASSWORD_UNCHANGED");
+    await s.agent
+      .post("/api/v1/admin/auth/password")
+      .set("x-csrf-token", s.csrf)
+      .send({ currentPassword: PASSWORD, newPassword: NEW_PASSWORD })
+      .expect(200);
+    await s.agent.get("/api/v1/admin/auth/me").expect(200);
+    await other.get("/api/v1/admin/auth/me").expect(401);
+    await login(s.email, NEW_PASSWORD).expect(200);
+  });
+
+  it("lets an Owner reset someone's password with a one-time link; only Owners reset Owners", async () => {
+    const s = await signedInStaff("pre-press", "prepress-reset");
+    // Earlier tests may already have used this 30 s code for the Owner (replays are refused).
+    await prisma.user.update({ where: { id: owner.userId }, data: { totpLastStep: null } });
+    await stepUp(owner);
+    const self = await owner.agent
+      .post(`/api/v1/admin/staff/${owner.userId}/reset-password`)
+      .set("x-csrf-token", owner.csrf);
+    expect(self.status).toBe(409);
+    const res = await owner.agent
+      .post(`/api/v1/admin/staff/${s.userId}/reset-password`)
+      .set("x-csrf-token", owner.csrf)
+      .expect(200);
+    expect(res.body.resetUrl).toMatch(/^http:\/\/localhost:5173\/accept-invite#token=/);
+    await s.agent.get("/api/v1/admin/auth/me").expect(401);
+    await login(s.email, PASSWORD).expect(401);
+    const reset = await prisma.user.findUniqueOrThrow({ where: { id: s.userId } });
+    expect(reset).toMatchObject({ staffStatus: "INVITED", passwordHash: null, totpEnabledAt: null });
+
+    const token = res.body.resetUrl.split("#token=")[1];
+    const accepted = await request(http)
+      .post("/api/v1/admin/auth/invitations/accept")
+      .send({ token, password: NEW_PASSWORD })
+      .expect(200);
+    expect(accepted.body.next).toBe("enroll");
+
+    // A manager who isn't an Owner can't reset an Owner.
+    const manager = await signedInStaff("finance", "staff-manager");
+    const custom = await owner.agent
+      .post("/api/v1/admin/roles")
+      .set("x-csrf-token", owner.csrf)
+      .send({ name: `Staff manager ${run}`, description: "Manages staff", permissions: ["staff.read", "staff.manage"] })
+      .expect(201);
+    await owner.agent
+      .patch(`/api/v1/admin/staff/${manager.userId}`)
+      .set("x-csrf-token", owner.csrf)
+      .send({ roleId: custom.body.id })
+      .expect(200);
+    await stepUp(manager);
+    const denied = await manager.agent
+      .post(`/api/v1/admin/staff/${owner.userId}/reset-password`)
+      .set("x-csrf-token", manager.csrf)
+      .expect(403);
+    expect(denied.body.code).toBe("OWNER_ONLY");
+  });
+});
+
 describe("owner safeguards and deactivation", () => {
   it("never removes the last active Owner, and nobody changes their own role", async () => {
     const admin = await signedInStaff("admin", "admin");

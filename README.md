@@ -62,6 +62,17 @@ It prints a single-use invitation link (7 days). The Owner opens it in the admin
 authenticator QR code; further staff are invited from Staff & roles. No email provider is chosen yet (D-07), so
 invitation links are shown to the inviting Owner to share directly.
 
+Locked out (forgotten password or lost authenticator)? There is no self-service reset yet, so on a trusted machine
+with `DATABASE_URL` set to the live database:
+
+```bash
+npm run admin:reset-owner                               # lists Owner accounts
+npm run admin:reset-owner -- --email owner@company.com  # one-time recovery link (7 days)
+```
+
+It clears that Owner's password and authenticator, signs out their sessions and prints a link where they choose a new
+password and scan a new QR code. Audit action: `staff.owner_recovery`.
+
 | Endpoint | Permission |
 | --- | --- |
 | `POST /admin/auth/login`, `/admin/auth/totp`, `/admin/auth/invitations/accept`, `/admin/auth/step-up`, `/admin/auth/logout`, `GET /admin/auth/me` | — (sign-in flow) |

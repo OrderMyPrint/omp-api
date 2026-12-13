@@ -6,6 +6,8 @@ import type { StaffContext } from "../auth/auth.service";
 import { CatalogueService } from "../catalogue/catalogue.service";
 import { normalisePhone } from "../commerce/customer-auth";
 import { ProblemException } from "../common/problem";
+import { EmailService } from "../email/email.service";
+import { quoteRequestAlert, quoteRequestReceived, quoteSent } from "../email/templates";
 import { priceConfiguration, type Configuration } from "../pricing/engine";
 import { PrismaService } from "../prisma/prisma.service";
 
@@ -53,6 +55,7 @@ export class QuotesService {
     private readonly prisma: PrismaService,
     private readonly catalogue: CatalogueService,
     private readonly audit: AuditService,
+    private readonly email: EmailService,
   ) {}
 
   private async nextNumber(tx: Prisma.TransactionClient) {
@@ -258,6 +261,33 @@ export class QuotesService {
       { timeout: 20_000 },
     );
     await this.audit.record({ actorKind: "system" }, "quote.requested", { type: "quote", id: quote.id });
+    const lines = items.map((i) => ({ description: i.productName, quantity: i.quantity, note: i.notes ?? null }));
+    const salesInbox = await this.email.inbox("sales");
+    await Promise.all([
+      salesInbox &&
+        this.email.send({
+          ...quoteRequestAlert({
+            number: quote.number,
+            contact,
+            companyName: input.companyName || null,
+            gstin: input.gstin || null,
+            lines,
+            needBy: input.needBy ?? null,
+            notes: input.notes ?? null,
+          }),
+          from: "noreply",
+          to: salesInbox,
+          ...(contact.email ? { replyTo: contact.email } : {}),
+          idempotencyKey: `quote-request-alert/${quote.number}`,
+        }),
+      contact.email &&
+        this.email.send({
+          ...quoteRequestReceived({ name: contact.name, number: quote.number, lines, needBy: input.needBy ?? null }),
+          from: "sales",
+          to: contact.email,
+          idempotencyKey: `quote-request-received/${quote.number}`,
+        }),
+    ]);
     return { number: quote.number };
   }
 
@@ -547,7 +577,26 @@ export class QuotesService {
       },
       { timeout: 20_000 },
     );
-    return this.get(id);
+    const to = (q.contact as { name?: string; email?: string | null } | null)?.email;
+    const emailedTo =
+      to &&
+      (await this.email.send({
+        ...quoteSent({
+          name: (q.contact as { name?: string }).name ?? "",
+          number: q.number,
+          revision,
+          companyName: q.companyName,
+          lines: view.lines.map((l) => ({ description: l.description, quantity: l.quantity, amount: l.lineTotal })),
+          totals: view.totals,
+          validUntil: q.validUntil,
+        }),
+        from: "sales",
+        to,
+        idempotencyKey: `quote-sent/${q.number}/${revision}`,
+      }))
+        ? to
+        : null;
+    return { ...(await this.get(id)), emailedTo };
   }
 
   async move(actor: StaffContext, id: string, status: QuoteStatus, ctx: AuditContext) {

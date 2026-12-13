@@ -5,6 +5,9 @@ import { AuditService, type AuditContext } from "../auth/audit.service";
 import type { StaffContext } from "../auth/auth.service";
 import { dayEnd, dayStart, istDay } from "../commerce/coupons.service";
 import { OTP_LOCK_MS, OTP_MAX_ATTEMPTS, OTP_RESEND_MS, OTP_TTL_MS } from "../commerce/customer-auth";
+import { EmailService } from "../email/email.service";
+import { EMAIL_TEMPLATES, testEmail } from "../email/templates";
+import { ProblemException } from "../common/problem";
 import { PrismaService } from "../prisma/prisma.service";
 
 const DAY = 24 * 3600_000;
@@ -68,6 +71,7 @@ export class InsightsService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly audit: AuditService,
+    private readonly email: EmailService,
   ) {}
 
   // ------------------------------------------------------------------ dashboard
@@ -482,7 +486,37 @@ export class InsightsService {
       },
       artwork: { decision: "D-05" },
       notifications: { decision: "D-25", templates: NOTIFICATIONS },
+      email: { ...(await this.email.status()), templates: EMAIL_TEMPLATES },
     };
+  }
+
+  /** Sends a test email to the signed-in staff member (D-07). */
+  async sendTestEmail(s: StaffContext, ctx: Omit<AuditContext, "actorId">) {
+    const status = await this.email.status();
+    if (!status.ready || !status.senders)
+      throw new ProblemException(409, "EMAIL_NOT_READY", "Email isn't set up yet", status.problem ?? undefined);
+    if (!s.user.email) throw new ProblemException(400, "NO_EMAIL", "Your account has no email address");
+    const sent = await this.email.send({
+      ...testEmail({ name: s.user.name ?? "", sender: status.senders.noreply, at: new Date() }),
+      from: "noreply",
+      to: s.user.email,
+    });
+    await this.audit.record(
+      { ...ctx, actorId: s.user.id },
+      "settings.email.test",
+      { type: "settings", id: "email" },
+      {
+        after: { sent },
+      },
+    );
+    if (!sent)
+      throw new ProblemException(
+        502,
+        "EMAIL_FAILED",
+        "Resend didn't accept the test email",
+        "Check the API logs on Vercel for the reason.",
+      );
+    return { sentTo: s.user.email };
   }
 
   async saveBusiness(s: StaffContext, input: BusinessDetails, ctx: Omit<AuditContext, "actorId">) {

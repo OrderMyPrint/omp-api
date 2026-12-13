@@ -1,4 +1,5 @@
-import { Body, Controller, Get, Header, Put, Query, Req, UseGuards } from "@nestjs/common";
+import { Body, Controller, Get, Header, HttpCode, Post, Put, Query, Req, UseGuards } from "@nestjs/common";
+import { Throttle } from "@nestjs/throttler";
 import { ApiOperation, ApiTags } from "@nestjs/swagger";
 import type { Request } from "express";
 import { z } from "zod";
@@ -108,5 +109,14 @@ export class AdminInsightsController {
       .strict()
       .parse(body);
     return this.insights.saveBusiness(s, input, ctxOf(req));
+  }
+
+  @Post("settings/email/test")
+  @HttpCode(200)
+  @RequirePermissions("settings.write")
+  @Throttle({ default: { limit: 3, ttl: 60_000 } })
+  @ApiOperation({ summary: "Send a test email to yourself (D-07); audited" })
+  testEmail(@Staff() s: StaffContext, @Req() req: Request) {
+    return this.insights.sendTestEmail(s, ctxOf(req));
   }
 }

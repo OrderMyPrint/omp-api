@@ -141,7 +141,7 @@ describe("quotations (AD-QUO-01/02)", () => {
     const validUntil = new Date(Date.now() + 14 * 86400_000).toISOString().slice(0, 10);
     await send(sales, "patch", `/api/v1/admin/quotes/${webQuoteId}`, { validUntil }).expect(200);
     const sent = await send(sales, "post", `/api/v1/admin/quotes/${webQuoteId}/send`).expect(200);
-    expect(sent.body).toMatchObject({ status: "SENT", revision: 1 });
+    expect(sent.body).toMatchObject({ status: "SENT", revision: 1, emailedTo: "asha@example.com" });
     expect(sent.body.revisions[0].snapshot.totals).toEqual(sent.body.totals);
     await send(sales, "post", `/api/v1/admin/quotes/${webQuoteId}/move`, { status: "REQUESTED" }).expect(409);
     await send(sales, "post", `/api/v1/admin/quotes/${webQuoteId}/move`, { status: "CLARIFICATION" }).expect(200);

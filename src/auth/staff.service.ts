@@ -1,6 +1,8 @@
 import { Injectable } from "@nestjs/common";
 import type { Prisma } from "@prisma/client";
 import { ProblemException } from "../common/problem";
+import { EmailService } from "../email/email.service";
+import { staffInvite, staffPasswordReset } from "../email/templates";
 import { PrismaService } from "../prisma/prisma.service";
 import { AuditService, type AuditContext } from "./audit.service";
 import { AuthService, normaliseEmail, type StaffContext } from "./auth.service";
@@ -43,6 +45,7 @@ export class StaffService {
     private readonly prisma: PrismaService,
     private readonly audit: AuditService,
     private readonly auth: AuthService,
+    private readonly email: EmailService,
   ) {}
 
   // ----------------------------------------------------------------- staff
@@ -75,7 +78,7 @@ export class StaffService {
     if (existing && (existing.kind !== "STAFF" || existing.staffStatus !== "INVITED"))
       throw new ProblemException(409, "EMAIL_IN_USE", "This email already has an account");
 
-    return this.prisma.$transaction(async (tx) => {
+    const result = await this.prisma.$transaction(async (tx) => {
       const user = existing
         ? await tx.user.update({ where: { id: existing.id }, data: { name: input.name.trim(), roleId: role.id } })
         : await tx.user.create({
@@ -89,12 +92,24 @@ export class StaffService {
         { after: { email, role: role.key } },
         tx,
       );
-      // No email provider yet (D-07): the Owner shares this one-time link directly.
       return {
         staff: present({ ...user, role: { id: role.id, key: role.key, name: role.name } } as StaffRow),
         ...invitation,
       };
     });
+    // The link is emailed (D-07) and also returned, so the inviter can share it if the email doesn't arrive.
+    const emailed = await this.email.send({
+      ...staffInvite({
+        name: input.name.trim(),
+        inviterName: actor.user.name ?? "An Owner",
+        roleName: role.name,
+        url: result.inviteUrl,
+        expiresAt: result.expiresAt,
+      }),
+      from: "noreply",
+      to: email,
+    });
+    return { ...result, emailed };
   }
 
   private async activeOwnerCount(tx: Prisma.TransactionClient, excludeUserId?: string) {
@@ -195,7 +210,7 @@ export class StaffService {
   async resetPassword(actor: StaffContext, id: string, ctx: AuditContext) {
     if (id === actor.user.id)
       throw new ProblemException(409, "SELF_CHANGE_FORBIDDEN", "Use Change password for your own account");
-    return this.prisma.$transaction(async (tx) => {
+    const result = await this.prisma.$transaction(async (tx) => {
       const user = await tx.user.findFirst({ where: { id, kind: "STAFF" }, include: { role: true } });
       if (!user) throw new ProblemException(404, "STAFF_NOT_FOUND", "Staff member not found");
       if (user.staffStatus === "DEACTIVATED")
@@ -223,8 +238,21 @@ export class StaffService {
         { before: { status: user.staffStatus }, after: { status: "INVITED" } },
         tx,
       );
-      return { resetUrl: link.inviteUrl, expiresAt: link.expiresAt };
+      return { resetUrl: link.inviteUrl, expiresAt: link.expiresAt, name: user.name, email: user.email };
     });
+    const emailed = result.email
+      ? await this.email.send({
+          ...staffPasswordReset({
+            name: result.name ?? "",
+            ownerName: actor.user.name ?? "An Owner",
+            url: result.resetUrl,
+            expiresAt: result.expiresAt,
+          }),
+          from: "noreply",
+          to: result.email,
+        })
+      : false;
+    return { resetUrl: result.resetUrl, expiresAt: result.expiresAt, emailed };
   }
 
   async revokeSessions(actor: StaffContext, id: string, ctx: AuditContext) {

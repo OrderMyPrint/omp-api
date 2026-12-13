@@ -5,6 +5,7 @@ import { AuthModule } from "./auth/auth.module";
 import { CatalogueModule } from "./catalogue/catalogue.module";
 import { CommerceModule } from "./commerce/commerce.module";
 import { ContentModule } from "./content/content.module";
+import { EmailModule } from "./email/email.module";
 import { FinanceModule } from "./finance/finance.module";
 import { HealthController } from "./health/health.controller";
 import { InsightsModule } from "./insights/insights.module";
@@ -24,6 +25,7 @@ import { SalesModule } from "./sales/sales.module";
       skipIf: () => process.env.THROTTLE_DISABLED === "true",
     }),
     PrismaModule,
+    EmailModule,
     CatalogueModule,
     PricingModule,
     AuthModule,

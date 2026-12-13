@@ -1,7 +1,9 @@
-import { Injectable } from "@nestjs/common";
+import { Injectable, Optional } from "@nestjs/common";
 import { hash as argonHash, verify as argonVerify } from "@node-rs/argon2";
 import type { Prisma, Role, StaffSession, User } from "@prisma/client";
 import { ProblemException } from "../common/problem";
+import { EmailService } from "../email/email.service";
+import { staffPasswordChanged } from "../email/templates";
 import { PrismaService } from "../prisma/prisma.service";
 import { AuditService, type AuditContext } from "./audit.service";
 import { decryptSecret, encryptSecret, newTotpSecret, otpauthUri, randomToken, sha256, verifyTotp } from "./crypto";
@@ -50,6 +52,7 @@ export class AuthService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly audit: AuditService,
+    @Optional() private readonly email?: EmailService,
   ) {}
 
   hashPassword(password: string) {
@@ -257,6 +260,11 @@ export class AuthService {
         tx,
       );
     });
+    await this.email?.send({
+      ...staffPasswordChanged({ name: user.name ?? "", at: new Date(), how: "reset" }),
+      from: "noreply",
+      to: email,
+    });
     return { reset: true };
   }
 
@@ -293,6 +301,12 @@ export class AuthService {
         tx,
       );
     });
+    if (user.email)
+      await this.email?.send({
+        ...staffPasswordChanged({ name: user.name ?? "", at: now, how: "changed" }),
+        from: "noreply",
+        to: user.email,
+      });
     return { changed: true };
   }
 

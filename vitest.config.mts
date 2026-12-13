@@ -18,6 +18,9 @@ const testEnv = {
   SMS_PROVIDER: "console",
   PAYMENT_PROVIDER: "test",
   TEST_PAYMENT_SECRET: "test-only-not-a-secret",
+  // Email (D-07): recorded in memory, nothing is sent.
+  EMAIL_PROVIDER: "console",
+  EMAIL_DOMAIN: "example.test",
 };
 Object.assign(process.env, testEnv); // for test/global-setup.ts (runs in this process)
 

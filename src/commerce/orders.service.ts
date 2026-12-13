@@ -4,6 +4,8 @@ import Decimal from "decimal.js";
 import { AuditService, type AuditContext } from "../auth/audit.service";
 import type { StaffContext } from "../auth/auth.service";
 import { ProblemException } from "../common/problem";
+import { EmailService } from "../email/email.service";
+import { orderConfirmed } from "../email/templates";
 import { PrismaService } from "../prisma/prisma.service";
 import {
   PAYMENT_PROVIDERS,
@@ -67,6 +69,7 @@ export class OrdersService {
     private readonly coupons: CouponsService,
     private readonly audit: AuditService,
     @Optional() @Inject(PAYMENT_PROVIDERS) private readonly providers: PaymentProvider[] = [],
+    @Optional() private readonly email?: EmailService,
   ) {}
 
   testProvider() {
@@ -281,13 +284,48 @@ export class OrdersService {
     return this.applyEvent(providerName, verified, body);
   }
 
+  /** "Order confirmed" email once payment is captured, when the customer gave an email (D-07). */
+  private async emailConfirmation(orderId: string) {
+    if (!this.email) return;
+    const order = await this.prisma.order.findUnique({ where: { id: orderId }, include: { items: true } });
+    const contact = order?.contact as { name?: string; email?: string | null } | undefined;
+    if (!order || !contact?.email) return;
+    const ship = order.shippingAddress as Partial<Address>;
+    await this.email.send({
+      ...orderConfirmed({
+        name: contact.name ?? ship.name ?? "",
+        orderNumber: order.orderNumber,
+        lines: order.items.map((i) => ({
+          description: i.productName,
+          quantity: i.quantity,
+          amount: money(i.lineTotal),
+        })),
+        totals: {
+          subtotal: money(order.subtotal),
+          discount: money(order.discountTotal),
+          shipping: money(order.shippingTotal),
+          tax: money(order.taxTotal),
+          total: money(order.grandTotal),
+        },
+        shipTo: [ship.name, ship.line1, ship.line2, [ship.city, ship.state, ship.pincode].filter(Boolean).join(", ")]
+          .filter(Boolean)
+          .join("\n"),
+      }),
+      from: "noreply",
+      replyToTeam: "support",
+      to: contact.email,
+      idempotencyKey: `order-confirmed/${order.orderNumber}`,
+    });
+  }
+
   private async applyEvent(provider: string, ev: VerifiedPaymentEvent, body: unknown) {
     const payment = await this.prisma.payment.findUnique({
       where: { provider_providerRef: { provider, providerRef: ev.providerRef } },
       include: { order: true },
     });
+    let paidOrderId: string | null = null;
     try {
-      return await this.prisma.$transaction(async (tx) => {
+      const result = await this.prisma.$transaction(async (tx) => {
         let outcome = "applied";
         if (!payment) outcome = "ignored";
         else if (ev.kind === "payment.captured") {
@@ -301,6 +339,7 @@ export class OrdersService {
             const order = payment.order;
             if (order.status === "AWAITING_PAYMENT" && !order.cancelledAt) {
               await tx.order.update({ where: { id: order.id }, data: { status: "PAID", paidAt: new Date() } });
+              paidOrderId = order.id;
               await this.event(tx, order.id, "payment.captured", `Payment captured — ₹${money(payment.amount)}`, {
                 kind: "system",
               });
@@ -346,6 +385,8 @@ export class OrdersService {
         });
         return { outcome };
       }, TX);
+      if (paidOrderId) await this.emailConfirmation(paidOrderId);
+      return result;
     } catch (error) {
       // Same event id again: already processed.
       if ((error as { code?: string }).code === "P2002") {

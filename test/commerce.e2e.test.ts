@@ -10,6 +10,7 @@ import {
   smsSenderFromEnv,
   paymentProvidersFromEnv,
 } from "../src/providers/providers";
+import { EmailService } from "../src/email/email.service";
 import { createApp } from "../src/setup";
 import { nextCode, signedInStaff, type Signed } from "./helpers";
 
@@ -148,7 +149,13 @@ describe("cart, checkout and payment", () => {
   });
 
   it("places one order per idempotency key and refuses a stale total", async () => {
-    const body = { name: "Asha Patel", billingAddress: address, acceptTerms: true, expectedTotal: total };
+    const body = {
+      name: "Asha Patel",
+      email: "asha.buyer@example.com",
+      billingAddress: address,
+      acceptTerms: true,
+      expectedTotal: total,
+    };
     await agent.post("/api/v1/checkout/orders").set("x-csrf-token", csrf).send(body).expect(400);
     const stale = await agent
       .post("/api/v1/checkout/orders")
@@ -207,11 +214,16 @@ describe("cart, checkout and payment", () => {
       .send({ providerRef: ref, outcome: "captured", amount: total, eventId: "evt_capture_1" })
       .expect(200);
     expect(ok.body.outcome).toBe("applied");
+    const confirmations = () =>
+      app.get(EmailService).outbox.filter((m) => m.tag === "order_confirmed" && m.subject.includes(orderNumber));
+    expect(confirmations()).toHaveLength(1);
+    expect(confirmations()[0]).toMatchObject({ to: "asha.buyer@example.com", replyTo: "support@example.test" });
     const dup = await request(http)
       .post("/api/v1/payments/test/complete")
       .send({ providerRef: ref, outcome: "captured", amount: total, eventId: "evt_capture_1" })
       .expect(200);
     expect(dup.body.outcome).toBe("duplicate");
+    expect(confirmations()).toHaveLength(1);
 
     const mine = await agent.get(`/api/v1/account/orders/${orderNumber}`).expect(200);
     expect(mine.body).toMatchObject({ status: "PAID", payment: "PAID" });

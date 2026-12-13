@@ -1,8 +1,10 @@
-import { Injectable } from "@nestjs/common";
+import { Injectable, Optional } from "@nestjs/common";
 import type { Prisma } from "@prisma/client";
 import { AuditService, type AuditContext } from "../auth/audit.service";
 import type { StaffContext } from "../auth/auth.service";
 import { ProblemException } from "../common/problem";
+import { EmailService } from "../email/email.service";
+import { orderDispatched } from "../email/templates";
 import { PrismaService } from "../prisma/prisma.service";
 
 const include = {
@@ -17,6 +19,7 @@ export class ShipmentsService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly audit: AuditService,
+    @Optional() private readonly email?: EmailService,
   ) {}
 
   private view(s: Row) {
@@ -288,6 +291,21 @@ export class ShipmentsService {
       },
       { timeout: 20_000 },
     );
+    const contact = s.order.contact as { name?: string; email?: string | null } | null;
+    if (contact?.email)
+      await this.email?.send({
+        ...orderDispatched({
+          name: contact.name ?? "",
+          orderNumber: s.order.orderNumber,
+          shipmentNumber: s.number,
+          carrier: s.carrier!.trim(),
+          awb: s.awb!.trim(),
+        }),
+        from: "noreply",
+        replyToTeam: "support",
+        to: contact.email,
+        idempotencyKey: `shipment-dispatched/${s.number}`,
+      });
     return this.get(id);
   }
 

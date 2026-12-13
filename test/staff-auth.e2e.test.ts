@@ -4,6 +4,7 @@ import { PrismaClient } from "@prisma/client";
 import request from "supertest";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { randomToken, sha256, totp } from "../src/auth/crypto";
+import { EmailService } from "../src/email/email.service";
 import { createApp } from "../src/setup";
 
 let app: INestApplication;
@@ -191,6 +192,11 @@ describe("permissions", () => {
       .send({ email: `prepress-${run}@example.com`, name: "Pre-press operator", roleId: prepress.id })
       .expect(201);
     expect(res.body.inviteUrl).toMatch(/^http:\/\/localhost:5173\/accept-invite#token=/);
+    expect(res.body.emailed).toBe(true);
+    const mail = app.get(EmailService).outbox.at(-1)!;
+    expect(mail).toMatchObject({ tag: "staff_invite", from: "noreply", to: `prepress-${run}@example.com` });
+    expect(mail.fromAddress).toBe("Order My Print <noreply@example.test>");
+    expect(mail.html).toContain(res.body.inviteUrl.replace(/&/g, "&amp;"));
     const token = res.body.inviteUrl.split("#token=")[1];
     const weak = await request(http)
       .post("/api/v1/admin/auth/invitations/accept")
@@ -291,6 +297,7 @@ describe("passwords", () => {
       .set("x-csrf-token", s.csrf)
       .send({ currentPassword: PASSWORD, newPassword: NEW_PASSWORD })
       .expect(200);
+    expect(app.get(EmailService).outbox.at(-1)).toMatchObject({ tag: "staff_password_changed", to: s.email });
     await s.agent.get("/api/v1/admin/auth/me").expect(200);
     await other.get("/api/v1/admin/auth/me").expect(401);
     await login(s.email, NEW_PASSWORD).expect(200);
@@ -310,6 +317,8 @@ describe("passwords", () => {
       .set("x-csrf-token", owner.csrf)
       .expect(200);
     expect(res.body.resetUrl).toMatch(/^http:\/\/localhost:5173\/accept-invite#token=/);
+    expect(res.body.emailed).toBe(true);
+    expect(app.get(EmailService).outbox.at(-1)).toMatchObject({ tag: "staff_password_reset", to: s.email });
     await s.agent.get("/api/v1/admin/auth/me").expect(401);
     await login(s.email, PASSWORD).expect(401);
     const reset = await prisma.user.findUniqueOrThrow({ where: { id: s.userId } });

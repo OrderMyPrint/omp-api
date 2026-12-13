@@ -9,6 +9,7 @@ import { EmailModule } from "./email/email.module";
 import { FinanceModule } from "./finance/finance.module";
 import { HealthController } from "./health/health.controller";
 import { InsightsModule } from "./insights/insights.module";
+import { LaunchModule } from "./launch/launch.module";
 import { OperationsModule } from "./operations/operations.module";
 import { PricingModule } from "./pricing/pricing.module";
 import { PrismaModule } from "./prisma/prisma.module";
@@ -34,6 +35,7 @@ import { SalesModule } from "./sales/sales.module";
     OperationsModule,
     FinanceModule,
     InsightsModule,
+    LaunchModule,
   ],
   controllers: [HealthController],
   providers: [{ provide: APP_GUARD, useClass: ThrottlerGuard }],

@@ -1,4 +1,5 @@
 import { Injectable, Optional } from "@nestjs/common";
+import { adminUrl } from "../common/public-urls";
 import { hash as argonHash, verify as argonVerify } from "@node-rs/argon2";
 import type { Prisma, Role, StaffSession, User } from "@prisma/client";
 import { ProblemException } from "../common/problem";
@@ -346,7 +347,7 @@ export class AuthService {
     await tx.staffInvitation.create({
       data: { tokenHash: sha256(token), userId, invitedById, expiresAt: new Date(Date.now() + INVITE_TTL_MS) },
     });
-    const base = (process.env.ADMIN_APP_URL ?? "http://localhost:5173").replace(/\/+$/, "");
+    const base = adminUrl();
     // Token in the URL fragment: never sent to servers or leaked in Referer headers.
     return {
       inviteUrl: `${base}/accept-invite#token=${token}`,

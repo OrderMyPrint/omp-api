@@ -3,6 +3,7 @@
  * (what email apps render reliably) and a plain-text body. Colours, type and the CMYK stripe follow
  * the storefront's tokens. Every value from a person or the database is escaped.
  */
+import { adminUrl, storefrontUrl } from "../common/public-urls";
 export type RenderedEmail = { tag: string; subject: string; html: string; text: string };
 
 const C = {
@@ -39,19 +40,7 @@ function safeUrl(url: string) {
   return /^https?:\/\/[^\s"'<>]+$/i.test(url) ? url : "#";
 }
 
-/** The storefront's address: STOREFRONT_URL, else the first allowed browser origin. */
-export function storefrontUrl() {
-  const explicit = process.env.STOREFRONT_URL?.trim();
-  const first = (process.env.CORS_ORIGINS ?? "")
-    .split(",")
-    .map((o) => o.trim())
-    .find(Boolean);
-  return (explicit || first || "http://localhost:3000").replace(/\/+$/, "");
-}
-
-export function adminUrl() {
-  return (process.env.ADMIN_APP_URL ?? "http://localhost:5173").replace(/\/+$/, "");
-}
+export { adminUrl, storefrontUrl };
 
 const inr = (amount: string | number) =>
   `₹${Number(amount).toLocaleString("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;

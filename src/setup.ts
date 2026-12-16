@@ -3,6 +3,7 @@ import { NestFactory } from "@nestjs/core";
 import type { NestExpressApplication } from "@nestjs/platform-express";
 import { DocumentBuilder, SwaggerModule } from "@nestjs/swagger";
 import helmet from "helmet";
+import { liveStorefrontOrigins } from "./common/public-urls";
 import { AppModule } from "./app.module";
 import { ProblemFilter } from "./common/problem";
 import { DOCS_CDN_ORIGIN, mountDocs } from "./docs";
@@ -36,7 +37,7 @@ export function configureApp(app: INestApplication): INestApplication {
   );
   // Storefront origins may call public endpoints without credentials; only admin
   // origins may send the staff session cookie (credentials) to /admin routes.
-  const storefront = new Set(allowedOrigins());
+  const storefront = new Set([...allowedOrigins(), ...liveStorefrontOrigins()]);
   const admin = new Set(allowedOrigins(process.env.ADMIN_ORIGINS ?? ""));
   app.enableCors((req: { headers: { origin?: string } }, cb: (err: Error | null, options: object) => void) => {
     const origin = req.headers.origin ?? "";

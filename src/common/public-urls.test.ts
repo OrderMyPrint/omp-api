@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from "vitest";
-import { adminUrl, storefrontUrl } from "./public-urls";
+import { adminUrl, liveStorefrontOrigins, storefrontUrl } from "./public-urls";
 
 const saved = { ...process.env };
 afterEach(() => {
@@ -31,5 +31,12 @@ describe("public link addresses", () => {
     process.env.CORS_ORIGINS = "";
     expect(adminUrl()).toBe("https://omp-admin-two.vercel.app");
     expect(storefrontUrl()).toBe("http://localhost:3000");
+  });
+
+  it("allows the live storefront domains to call the API only on the live site", () => {
+    process.env.VERCEL_ENV = "production";
+    expect(liveStorefrontOrigins()).toEqual(["https://www.ordermyprint.in", "https://ordermyprint.in"]);
+    process.env.VERCEL_ENV = "preview";
+    expect(liveStorefrontOrigins()).toEqual([]);
   });
 });

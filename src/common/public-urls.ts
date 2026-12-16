@@ -37,3 +37,10 @@ export function storefrontUrl() {
     .find(Boolean);
   return pick(process.env.STOREFRONT_URL?.trim() || first, LIVE_DOMAINS.storefront, "http://localhost:3000");
 }
+
+/** Browser origins of the live storefront (apex and www), allowed to call public API routes. */
+export function liveStorefrontOrigins(): string[] {
+  if (process.env.VERCEL_ENV !== "production") return [];
+  const www = LIVE_DOMAINS.storefront;
+  return [www, www.replace("://www.", "://")];
+}

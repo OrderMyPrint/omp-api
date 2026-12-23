@@ -30,12 +30,20 @@ const categoryCreate = z
     about: longText(2000).optional(),
   })
   .strict();
+const imageUrl = z
+  .string()
+  .regex(
+    /^(\/[A-Za-z0-9._\-/]+|https:\/\/[^\s]+|http:\/\/localhost:\d+\/api\/v1\/storage\/local\/media\?[^\s]+)$/,
+    "Use a site image path like /images/x.png or an https URL",
+  )
+  .max(500);
 const categoryPatch = z
   .object({
     name: text(80),
     summary: text(160),
     lead: longText(400),
     about: longText(2000),
+    imageUrl,
     isVisible: z.boolean(),
   })
   .partial()
@@ -52,10 +60,8 @@ const productPatch = z
     turnaroundMinDays: z.number().int().min(1).max(60),
     turnaroundMaxDays: z.number().int().min(1).max(60),
     uploadTiming: z.enum(["BEFORE_CART", "AFTER_CHECKOUT", "EITHER"]),
-    imageUrl: z
-      .string()
-      .regex(/^(\/[A-Za-z0-9._\-/]+|https:\/\/[^\s]+)$/, "Use a site image path like /images/x.png or an https URL")
-      .max(500),
+    imageUrl,
+    qcChecklist: z.array(text(120)).max(20),
     isVisible: z.boolean(),
   })
   .partial()

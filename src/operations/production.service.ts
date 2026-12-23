@@ -1,8 +1,11 @@
-import { Injectable } from "@nestjs/common";
+import { Injectable, Optional } from "@nestjs/common";
 import type { JobStatus, Prisma } from "@prisma/client";
 import { AuditService, type AuditContext } from "../auth/audit.service";
 import type { StaffContext } from "../auth/auth.service";
+import { artworkItemInclude, artworkState } from "../artwork/artwork-slots";
 import { ProblemException } from "../common/problem";
+import { EmailService } from "../email/email.service";
+import { productionStarted } from "../email/order-templates";
 import { PrismaService } from "../prisma/prisma.service";
 
 /** Forward and one-step-back moves on the production board. QC decides the way out of QUALITY_CHECK. */
@@ -28,7 +31,16 @@ export const QC_CHECKLIST = [
 
 const jobInclude = {
   order: { select: { id: true, orderNumber: true, onHold: true, status: true, contact: true, companyName: true } },
-  orderItem: { select: { id: true, productName: true, quantity: true, specSnapshot: true, status: true } },
+  orderItem: {
+    select: {
+      id: true,
+      productName: true,
+      quantity: true,
+      specSnapshot: true,
+      status: true,
+      product: { select: { qcChecklist: true } },
+    },
+  },
 } satisfies Prisma.ProductionJobInclude;
 type JobRow = Prisma.ProductionJobGetPayload<{ include: typeof jobInclude }>;
 
@@ -40,12 +52,19 @@ const specText = (snapshot: unknown) => {
   return [...options, ...(sizes.length ? [sizes.join(" ")] : [])].join(" · ");
 };
 
+/** The standard points plus the product's own (set on the product in the catalogue). */
+const checksOf = (j: JobRow): { key: string; label: string }[] => [
+  ...QC_CHECKLIST,
+  ...(j.orderItem.product?.qcChecklist ?? []).map((label) => ({ key: label, label })),
+];
+
 /** AD-PRD-01/02, AD-QC-01 · Production jobs and quality control. */
 @Injectable()
 export class ProductionService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly audit: AuditService,
+    @Optional() private readonly email?: EmailService,
   ) {}
 
   private view(j: JobRow) {
@@ -60,6 +79,7 @@ export class ProductionService {
       qcFailCount: j.qcFailCount,
       qcNotes: j.qcNotes,
       qcChecklist: j.qcChecklist,
+      checks: checksOf(j),
       qcPassedAt: j.qcPassedAt,
       createdAt: j.createdAt,
       updatedAt: j.updatedAt,
@@ -81,6 +101,11 @@ export class ProductionService {
     return (await this.prisma.companyMember.count({ where: { userId, company: { creditEnabled: true } } })) > 0;
   }
 
+  /** An unpaid order can start only for a customer whose company has approved credit terms. */
+  async canStartUnpaid(order: { status: string; userId: string }) {
+    return order.status === "AWAITING_PAYMENT" && (await this.hasCredit(order.userId));
+  }
+
   /** The board: order items that can start, and every job that isn't long finished. */
   async board() {
     const [jobs, candidates] = await Promise.all([
@@ -99,7 +124,7 @@ export class ProductionService {
           order: { status: { in: ["PAID", "IN_PRODUCTION", "AWAITING_PAYMENT"] } },
         },
         orderBy: { order: { placedAt: "asc" } },
-        include: { order: true },
+        include: { ...artworkItemInclude, order: true },
         take: 300,
       }),
     ]);
@@ -114,6 +139,7 @@ export class ProductionService {
         quantity: item.quantity,
         spec: specText(item.specSnapshot),
         onCredit: unpaid,
+        artwork: artworkState(item),
         order: {
           id: item.order.id,
           number: item.order.orderNumber,
@@ -134,16 +160,16 @@ export class ProductionService {
 
   /**
    * Starts a job for one order item. Gates: the order is paid (or its company has credit
-   * terms), isn't on hold or cancelled, and staff confirm the artwork was checked.
+   * terms), isn't on hold or cancelled, and every artwork slot has an approved file.
    */
   async start(
     actor: StaffContext,
-    input: { orderItemId: string; artworkChecked: boolean; artworkNote?: string; dueOn?: string; station?: string },
+    input: { orderItemId: string; artworkNote?: string; dueOn?: string; station?: string },
     ctx: AuditContext,
   ) {
     const item = await this.prisma.orderItem.findUnique({
       where: { id: input.orderItemId },
-      include: { order: true, job: true },
+      include: { ...artworkItemInclude, order: true, job: true },
     });
     if (!item) throw new ProblemException(404, "ITEM_NOT_FOUND", "Order item not found");
     if (item.job) throw new ProblemException(409, "JOB_EXISTS", `This item already has job ${item.job.number}`);
@@ -164,8 +190,17 @@ export class ProductionService {
         "ORDER_NOT_READY",
         `A ${order.status.toLowerCase()} order can't start production`,
       );
-    if (!input.artworkChecked)
-      throw new ProblemException(400, "ARTWORK_NOT_CONFIRMED", "Confirm that the artwork has been checked");
+    const artwork = artworkState(item);
+    if (!artwork.ready)
+      throw new ProblemException(
+        409,
+        "ARTWORK_NOT_APPROVED",
+        "The artwork isn't approved yet",
+        `Waiting for: ${artwork.slots
+          .filter((x) => x.status !== "APPROVED" && x.status !== "WAIVED")
+          .map((x) => x.label)
+          .join(", ")}. Approve the files in Artwork review, or mark them as not needed.`,
+      );
     const job = await this.prisma.$transaction(
       async (tx) => {
         const seq = await tx.counter.upsert({
@@ -214,6 +249,19 @@ export class ProductionService {
       },
       { timeout: 20_000 },
     );
+    const contact = order.contact as { name?: string; email?: string | null };
+    if (contact.email)
+      await this.email?.send({
+        ...productionStarted({
+          name: contact.name ?? "",
+          orderNumber: order.orderNumber,
+          product: item.productName,
+        }),
+        from: "noreply",
+        replyToTeam: "support",
+        to: contact.email,
+        idempotencyKey: `production-started/${job.id}`,
+      });
     return this.job(job.id);
   }
 
@@ -280,7 +328,7 @@ export class ProductionService {
     const j = await this.movable(id);
     if (j.status !== "QUALITY_CHECK")
       throw new ProblemException(409, "NOT_IN_QC", "This job isn't waiting for a quality check");
-    const checklist = Object.fromEntries(QC_CHECKLIST.map((c) => [c.key, input.checklist[c.key] === true]));
+    const checklist = Object.fromEntries(checksOf(j).map((c) => [c.key, input.checklist[c.key] === true]));
     if (input.result === "PASS" && Object.values(checklist).some((v) => !v))
       throw new ProblemException(400, "CHECKLIST_INCOMPLETE", "Tick every point to pass, or fail the job with a note");
     if (input.result === "FAIL" && (input.notes ?? "").trim().length < 5)

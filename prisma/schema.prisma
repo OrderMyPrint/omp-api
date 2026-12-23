@@ -83,6 +83,8 @@ model Product {
   /// Key specs as [{label, value}] for display.
   specs             Json             @default("[]")
   uses              String[]         @default([])
+  /// Extra quality checks for this product, on top of the standard checklist (AD-QC-01).
+  qcChecklist       String[]         @default([]) @map("qc_checklist")
   materials         String[]         @default([])
   taxProfileId      String           @map("tax_profile_id") @db.Uuid
   taxProfile        TaxProfile       @relation(fields: [taxProfileId], references: [id], onDelete: Restrict)
@@ -416,17 +418,19 @@ model FaqItem {
 /// Images used on pages. Upload to object storage arrives with D-05; until then
 /// assets reference files already shipped with the storefront (e.g. /images/hero.png).
 model MediaAsset {
-  id        String   @id @default(uuid()) @db.Uuid
-  url       String   @unique
-  fileName  String   @map("file_name")
-  mimeType  String   @map("mime_type")
-  width     Int?
-  height    Int?
-  sizeBytes Int?     @map("size_bytes")
+  id         String   @id @default(uuid()) @db.Uuid
+  url        String   @unique
+  fileName   String   @map("file_name")
+  mimeType   String   @map("mime_type")
+  width      Int?
+  height     Int?
+  sizeBytes  Int?     @map("size_bytes")
+  /// Set for uploaded images: where the file lives in the public store (D-05).
+  storageKey String?  @unique @map("storage_key")
   /// Required before an image can appear on a published page.
-  alt       String   @default("")
-  createdAt DateTime @default(now()) @map("created_at")
-  updatedAt DateTime @updatedAt @map("updated_at")
+  alt        String   @default("")
+  createdAt  DateTime @default(now()) @map("created_at")
+  updatedAt  DateTime @updatedAt @map("updated_at")
 
   @@map("media_assets")
 }
@@ -617,6 +621,11 @@ model Order {
   /// Coupon used (code as typed at checkout); the redemption row links the coupon.
   couponCode         String?           @map("coupon_code")
   couponRedemption   CouponRedemption?
+  /// The accepted quotation this order was created from.
+  quoteId            String?           @unique @map("quote_id") @db.Uuid
+  quote              Quote?            @relation(fields: [quoteId], references: [id], onDelete: Restrict)
+  artworkLinks       ArtworkLink[]
+  invoices           Invoice[]
 
   @@unique([userId, idempotencyKey])
   @@index([status, placedAt])
@@ -625,29 +634,32 @@ model Order {
 }
 
 model OrderItem {
-  id               String          @id @default(uuid()) @db.Uuid
-  orderId          String          @map("order_id") @db.Uuid
-  order            Order           @relation(fields: [orderId], references: [id], onDelete: Cascade)
-  productId        String          @map("product_id") @db.Uuid
-  product          Product         @relation(fields: [productId], references: [id], onDelete: Restrict)
-  productName      String          @map("product_name")
+  id               String           @id @default(uuid()) @db.Uuid
+  orderId          String           @map("order_id") @db.Uuid
+  order            Order            @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  /// Null for a free-text line of a converted quotation.
+  productId        String?          @map("product_id") @db.Uuid
+  product          Product?         @relation(fields: [productId], references: [id], onDelete: Restrict)
+  productName      String           @map("product_name")
   /// What was ordered (labels and keys) — immutable (trigger).
-  specSnapshot     Json            @map("spec_snapshot")
+  specSnapshot     Json             @map("spec_snapshot")
   /// Every price line and total as charged — immutable (trigger).
-  priceSnapshot    Json            @map("price_snapshot")
-  pricingVersionId String          @map("pricing_version_id") @db.Uuid
+  priceSnapshot    Json             @map("price_snapshot")
+  /// Null when the price came from a quotation instead of the pricing engine.
+  pricingVersionId String?          @map("pricing_version_id") @db.Uuid
   quantity         Int
-  unitPrice        Decimal         @map("unit_price") @db.Decimal(12, 4)
-  lineSubtotal     Decimal         @map("line_subtotal") @db.Decimal(12, 2)
+  unitPrice        Decimal          @map("unit_price") @db.Decimal(12, 4)
+  lineSubtotal     Decimal          @map("line_subtotal") @db.Decimal(12, 2)
   /// Share of the order's coupon discount; GST is charged on lineSubtotal − discount.
-  discountAmount   Decimal         @default(0) @map("discount_amount") @db.Decimal(12, 2)
-  gstRate          Decimal         @map("gst_rate") @db.Decimal(5, 2)
-  taxAmount        Decimal         @map("tax_amount") @db.Decimal(12, 2)
-  lineTotal        Decimal         @map("line_total") @db.Decimal(12, 2)
-  status           OrderItemStatus @default(ACTIVE)
-  cancelledAt      DateTime?       @map("cancelled_at")
+  discountAmount   Decimal          @default(0) @map("discount_amount") @db.Decimal(12, 2)
+  gstRate          Decimal          @map("gst_rate") @db.Decimal(5, 2)
+  taxAmount        Decimal          @map("tax_amount") @db.Decimal(12, 2)
+  lineTotal        Decimal          @map("line_total") @db.Decimal(12, 2)
+  status           OrderItemStatus  @default(ACTIVE)
+  cancelledAt      DateTime?        @map("cancelled_at")
   job              ProductionJob?
   shipmentItems    ShipmentItem[]
+  artwork          ArtworkVersion[]
 
   @@index([orderId])
   @@map("order_items")
@@ -731,6 +743,7 @@ model Refund {
   method        String?
   /// Gateway refund id or bank transfer reference (UTR).
   reference     String?
+  creditNote    Invoice?
 
   @@index([orderId])
   @@index([status, createdAt])
@@ -782,6 +795,10 @@ enum QuoteStatus {
   CLARIFICATION
   ACCEPTED
   DECLINED
+  /// Sent, and the "valid until" date has passed.
+  EXPIRED
+  /// Turned into an order.
+  CONVERTED
 }
 
 /// Yearly quote-number counter (Q-2026-0001).
@@ -825,6 +842,7 @@ model Quote {
   updatedAt      DateTime        @updatedAt @map("updated_at")
   lines          QuoteLine[]
   revisions      QuoteRevision[]
+  order          Order?
 
   @@index([status, updatedAt])
   @@map("quotes")
@@ -919,25 +937,30 @@ model ProductionJob {
 enum ShipmentStatus {
   PACKED
   DISPATCHED
+  IN_TRANSIT
+  OUT_FOR_DELIVERY
+  EXCEPTION
   DELIVERED
+  RETURNED
 }
 
 /// A consignment for all or part of an order (AD-SHP-01/02). Courier and AWB are typed in by hand in Release 1 (D-06b).
 model Shipment {
-  id           String         @id @default(uuid()) @db.Uuid
-  number       String         @unique
-  orderId      String         @map("order_id") @db.Uuid
-  order        Order          @relation(fields: [orderId], references: [id], onDelete: Restrict)
-  status       ShipmentStatus @default(PACKED)
+  id           String          @id @default(uuid()) @db.Uuid
+  number       String          @unique
+  orderId      String          @map("order_id") @db.Uuid
+  order        Order           @relation(fields: [orderId], references: [id], onDelete: Restrict)
+  status       ShipmentStatus  @default(PACKED)
   carrier      String?
   awb          String?
-  trackingUrl  String?        @map("tracking_url")
+  trackingUrl  String?         @map("tracking_url")
   notes        String?
-  createdById  String         @map("created_by_id") @db.Uuid
-  createdAt    DateTime       @default(now()) @map("created_at")
-  dispatchedAt DateTime?      @map("dispatched_at")
-  deliveredAt  DateTime?      @map("delivered_at")
+  createdById  String          @map("created_by_id") @db.Uuid
+  createdAt    DateTime        @default(now()) @map("created_at")
+  dispatchedAt DateTime?       @map("dispatched_at")
+  deliveredAt  DateTime?       @map("delivered_at")
   items        ShipmentItem[]
+  events       ShipmentEvent[]
 
   @@index([orderId])
   @@index([status])
@@ -1029,4 +1052,146 @@ model BusinessSettings {
   updatedAt   DateTime @updatedAt @map("updated_at")
 
   @@map("business_settings")
+}
+
+/// Courier progress recorded by staff after dispatch (AD-SHP-01).
+model ShipmentEvent {
+  id         String         @id @default(uuid()) @db.Uuid
+  shipmentId String         @map("shipment_id") @db.Uuid
+  shipment   Shipment       @relation(fields: [shipmentId], references: [id], onDelete: Cascade)
+  status     ShipmentStatus
+  note       String?
+  actorId    String?        @map("actor_id") @db.Uuid
+  at         DateTime       @default(now())
+
+  @@index([shipmentId, at])
+  @@map("shipment_events")
+}
+
+// ---------------------------------------------------------------------------
+// Artwork (AD-ART-01/02) — files live in private object storage (D-05: Vercel Blob).
+// Each upload is a new version; a version's decision is recorded once and stays read-only.
+// ---------------------------------------------------------------------------
+
+enum ArtworkStatus {
+  /// Upload link issued, file not confirmed yet.
+  UPLOADING
+  /// Wrong type, damaged or too large: never served to anyone.
+  CHECK_FAILED
+  IN_REVIEW
+  APPROVED
+  REVISION_REQUESTED
+  REJECTED
+  /// A newer file replaced it before review.
+  SUPERSEDED
+  /// Staff recorded that no file is needed here (reason required).
+  WAIVED
+}
+
+model ArtworkVersion {
+  id             String        @id @default(uuid()) @db.Uuid
+  orderItemId    String        @map("order_item_id") @db.Uuid
+  orderItem      OrderItem     @relation(fields: [orderItemId], references: [id], onDelete: Cascade)
+  slotKey        String        @map("slot_key")
+  slotLabel      String        @map("slot_label")
+  /// Given once the upload is confirmed (1, 2, 3… per slot).
+  version        Int?
+  status         ArtworkStatus @default(UPLOADING)
+  fileName       String        @map("file_name")
+  extension      String
+  sizeBytes      Int           @map("size_bytes")
+  storageKey     String?       @unique @map("storage_key")
+  /// What the file really is, from its signature: pdf · png · jpg · svg · cdr.
+  detectedType   String?       @map("detected_type")
+  /// {width, height, dpi, pages, warnings: [{code, message}], failure, cleaned: [..]}
+  checks         Json          @default("{}")
+  /// NOT_SCANNED until a scanning service is chosen (D-29).
+  scanStatus     String        @default("NOT_SCANNED") @map("scan_status")
+  /// customer · staff
+  uploadedByKind String        @map("uploaded_by_kind")
+  uploadedById   String?       @map("uploaded_by_id") @db.Uuid
+  note           String?
+  submittedAt    DateTime?     @map("submitted_at")
+  reviewedById   String?       @map("reviewed_by_id") @db.Uuid
+  reviewedAt     DateTime?     @map("reviewed_at")
+  reasonCodes    String[]      @default([]) @map("reason_codes")
+  reviewMessage  String?       @map("review_message")
+  /// Reviewer confirmed a CDR was opened in CorelDRAW (no automatic preview or checks exist).
+  openedInEditor Boolean       @default(false) @map("opened_in_editor")
+  createdAt      DateTime      @default(now()) @map("created_at")
+
+  @@unique([orderItemId, slotKey, version])
+  @@index([status, submittedAt])
+  @@map("artwork_versions")
+}
+
+/// A private upload page for one order, sent to the customer. Only the token's hash is stored.
+model ArtworkLink {
+  id          String    @id @default(uuid()) @db.Uuid
+  tokenHash   String    @unique @map("token_hash")
+  orderId     String    @map("order_id") @db.Uuid
+  order       Order     @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  createdById String?   @map("created_by_id") @db.Uuid
+  expiresAt   DateTime  @map("expires_at")
+  revokedAt   DateTime? @map("revoked_at")
+  createdAt   DateTime  @default(now()) @map("created_at")
+
+  @@index([orderId])
+  @@map("artwork_links")
+}
+
+// ---------------------------------------------------------------------------
+// GST invoices and credit notes (AD-INV-01). Immutable once issued (trigger): a mistake is
+// corrected with a credit note, never by editing. Numbers run without gaps per financial year.
+// ---------------------------------------------------------------------------
+
+enum InvoiceType {
+  INVOICE
+  CREDIT_NOTE
+}
+
+model Invoice {
+  id            String      @id @default(uuid()) @db.Uuid
+  type          InvoiceType
+  number        String      @unique
+  /// e.g. "26-27" (April–March).
+  financialYear String      @map("financial_year")
+  orderId       String      @map("order_id") @db.Uuid
+  order         Order       @relation(fields: [orderId], references: [id], onDelete: Restrict)
+  /// Credit notes: the invoice they correct and the refund they document.
+  originalId    String?     @map("original_id") @db.Uuid
+  original      Invoice?    @relation("CreditNotes", fields: [originalId], references: [id], onDelete: Restrict)
+  creditNotes   Invoice[]   @relation("CreditNotes")
+  refundId      String?     @unique @map("refund_id") @db.Uuid
+  refund        Refund?     @relation(fields: [refundId], references: [id], onDelete: Restrict)
+  reason        String?
+  seller        Json
+  buyer         Json
+  placeOfSupply String      @map("place_of_supply")
+  /// Seller and place of supply in the same state: CGST + SGST, otherwise IGST.
+  intraState    Boolean     @map("intra_state")
+  lines         Json
+  taxableTotal  Decimal     @map("taxable_total") @db.Decimal(12, 2)
+  cgst          Decimal     @db.Decimal(12, 2)
+  sgst          Decimal     @db.Decimal(12, 2)
+  igst          Decimal     @db.Decimal(12, 2)
+  total         Decimal     @db.Decimal(12, 2)
+  issuedById    String      @map("issued_by_id") @db.Uuid
+  issuedAt      DateTime    @default(now()) @map("issued_at")
+
+  @@index([orderId])
+  @@index([issuedAt])
+  @@map("invoices")
+}
+
+/// Staff wording for a customer email; empty fields use the built-in wording.
+model EmailTemplate {
+  tag         String   @id
+  subject     String?
+  message     String?
+  enabled     Boolean  @default(true)
+  updatedById String?  @map("updated_by_id") @db.Uuid
+  updatedAt   DateTime @updatedAt @map("updated_at")
+
+  @@map("email_templates")
 }

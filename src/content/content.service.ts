@@ -1,10 +1,20 @@
-import { Injectable } from "@nestjs/common";
+import { Injectable, Logger } from "@nestjs/common";
+import { randomUUID } from "node:crypto";
 import type { Prisma } from "@prisma/client";
 import { AuditService, type AuditContext } from "../auth/audit.service";
 import type { StaffContext } from "../auth/auth.service";
 import { CatalogueService } from "../catalogue/catalogue.service";
 import { ProblemException } from "../common/problem";
 import { PrismaService } from "../prisma/prisma.service";
+import {
+  CONTENT_TYPES,
+  checkFile,
+  extensionOf,
+  safeFileName,
+  typeOfExtension,
+  type FileType,
+} from "../storage/file-check";
+import { StorageService } from "../storage/storage.service";
 import {
   MENU_KEYS,
   navigationSchemas,
@@ -55,6 +65,9 @@ function collectRefs(value: unknown, refs: Refs = emptyRefs()): Refs {
   return refs;
 }
 
+const IMAGE_TYPES: FileType[] = ["png", "jpg", "webp"];
+const IMAGE_MAX_BYTES = 10 * 1024 * 1024;
+
 type Lookup = Awaited<ReturnType<ContentService["lookup"]>>;
 
 @Injectable()
@@ -63,6 +76,7 @@ export class ContentService {
     private readonly prisma: PrismaService,
     private readonly catalogue: CatalogueService,
     private readonly audit: AuditService,
+    private readonly storage: StorageService,
   ) {}
 
   // ---------------------------------------------------------------- lookup
@@ -734,20 +748,31 @@ export class ContentService {
 
   // ----------------------------------------------------------------- media
 
-  /** Where each image is used (drafts and published pages, menus, settings). */
+  /** Where each image is used (drafts and published pages, settings, products and categories). */
   private async mediaUsage() {
-    const [versions, settings] = await Promise.all([
+    const [versions, settings, uploaded, products, categories] = await Promise.all([
       this.prisma.contentPageVersion.findMany({
         where: { status: { in: ["DRAFT", "PUBLISHED"] } },
         include: { page: { select: { title: true } } },
       }),
       this.prisma.siteSettings.findUnique({ where: { id: "site" } }),
+      this.prisma.mediaAsset.findMany({ select: { id: true, url: true } }),
+      this.prisma.product.findMany({ select: { name: true, imageUrl: true } }),
+      this.prisma.category.findMany({ select: { name: true, imageUrl: true } }),
     ]);
     const usage = new Map<string, Set<string>>();
     const note = (refs: Refs, where: string) =>
       refs.media.forEach((id) => usage.set(id, (usage.get(id) ?? new Set()).add(where)));
     for (const v of versions) note(collectRefs(v.document), `${v.page.title}${v.status === "DRAFT" ? " (draft)" : ""}`);
     if (settings) note(collectRefs([settings.draft, settings.published]), "Site settings");
+    // Products and categories point at an image by its address.
+    const byUrl = new Map(uploaded.map((m) => [m.url, m.id]));
+    const noteUrl = (url: string, where: string) => {
+      const id = byUrl.get(url);
+      if (id) usage.set(id, (usage.get(id) ?? new Set()).add(where));
+    };
+    products.forEach((p) => noteUrl(p.imageUrl, `Product: ${p.name}`));
+    categories.forEach((c) => noteUrl(c.imageUrl, `Category: ${c.name}`));
     return usage;
   }
 
@@ -757,6 +782,70 @@ export class ContentService {
       this.mediaUsage(),
     ]);
     return rows.map((m) => ({ ...m, usedOn: [...(usage.get(m.id) ?? [])] }));
+  }
+
+  mediaStorageReady() {
+    return this.storage.ready("media");
+  }
+
+  /** Website images: photos only. SVG is left out because it can carry scripts. */
+  async startMediaUpload(input: { fileName: string; sizeBytes: number }) {
+    const type = typeOfExtension(extensionOf(input.fileName));
+    if (!type || !IMAGE_TYPES.includes(type))
+      throw new ProblemException(422, "FILE_TYPE_NOT_ACCEPTED", "Upload a PNG, JPG or WebP image");
+    if (input.sizeBytes > IMAGE_MAX_BYTES)
+      throw new ProblemException(422, "FILE_TOO_LARGE", "Images can be up to 10 MB", "Export a smaller version.");
+    const key = `media/${randomUUID()}/${safeFileName(input.fileName)}`;
+    const upload = await this.storage.uploadTarget("media", key, {
+      contentType: CONTENT_TYPES[type],
+      maxBytes: IMAGE_MAX_BYTES,
+    });
+    return { key, upload };
+  }
+
+  async completeMediaUpload(
+    actor: StaffContext,
+    input: { key: string; fileName: string; alt: string },
+    ctx: AuditContext,
+  ) {
+    if (await this.prisma.mediaAsset.findUnique({ where: { storageKey: input.key } }))
+      throw new ProblemException(409, "MEDIA_EXISTS", "This image is already in the library");
+    const size = await this.storage.size("media", input.key);
+    if (size === null) throw new ProblemException(409, "UPLOAD_INCOMPLETE", "The image didn't arrive", "Try again.");
+    const check =
+      size > IMAGE_MAX_BYTES
+        ? { failure: "Images can be up to 10 MB.", type: null, width: null, height: null }
+        : checkFile(await this.storage.read("media", input.key), extensionOf(input.key), { allowed: IMAGE_TYPES });
+    if (check.failure || !check.type) {
+      await this.removeFile(input.key);
+      throw new ProblemException(422, "FILE_REJECTED", "This image can't be used", check.failure ?? undefined);
+    }
+    const url = await this.storage.publicUrl(input.key);
+    const m = await this.prisma.mediaAsset.create({
+      data: {
+        url,
+        storageKey: input.key,
+        fileName: input.fileName,
+        mimeType: CONTENT_TYPES[check.type],
+        width: check.width ?? null,
+        height: check.height ?? null,
+        sizeBytes: size,
+        alt: input.alt,
+      },
+    });
+    await this.audit.record(
+      { ...ctx, actorId: actor.user.id },
+      "media.uploaded",
+      { type: "media", id: m.id },
+      { after: { fileName: m.fileName, sizeBytes: size } },
+    );
+    return m;
+  }
+
+  private async removeFile(key: string) {
+    await this.storage
+      .remove("media", key)
+      .catch((e: Error) => new Logger("Media").warn(`An image file couldn't be deleted: ${e.message}`));
   }
 
   async registerMedia(
@@ -793,9 +882,10 @@ export class ContentService {
     const used = (await this.mediaUsage()).get(id);
     if (used?.size)
       throw new ProblemException(409, "MEDIA_IN_USE", "Images in use can’t be deleted", [...used].join(", "));
-    await this.prisma.mediaAsset.delete({ where: { id } }).catch(() => {
+    const gone = await this.prisma.mediaAsset.delete({ where: { id } }).catch(() => {
       throw new ProblemException(404, "MEDIA_NOT_FOUND", "Image not found");
     });
+    if (gone.storageKey) await this.removeFile(gone.storageKey);
     await this.audit.record({ ...ctx, actorId: actor.user.id }, "media.deleted", { type: "media", id });
     return { deleted: true };
   }

@@ -37,6 +37,7 @@ export type ProductPatch = {
   turnaroundMaxDays?: number;
   uploadTiming?: "BEFORE_CART" | "AFTER_CHECKOUT" | "EITHER";
   imageUrl?: string;
+  qcChecklist?: string[];
   isVisible?: boolean;
 };
 export type OptionPatch = {
@@ -276,6 +277,7 @@ export class CatalogueAdminService {
       lead: row.lead,
       description: row.description,
       imageUrl: row.imageUrl,
+      qcChecklist: row.qcChecklist,
       category: row.category,
       isVisible: row.isVisible,
       unitOne: row.unitOne,

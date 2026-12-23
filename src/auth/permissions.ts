@@ -40,6 +40,7 @@ export const PERMISSIONS: PermissionDef[] = [
   { key: "refunds.request", module: "Payments & invoices", label: "Request refunds" },
   { key: "refunds.approve", module: "Payments & invoices", label: "Approve refunds" },
   { key: "invoices.read", module: "Payments & invoices", label: "View invoices" },
+  { key: "invoices.issue", module: "Payments & invoices", label: "Issue invoices & credit notes" },
   { key: "coupons.read", module: "Coupons", label: "View coupons" },
   { key: "coupons.write", module: "Coupons", label: "Create & edit coupons" },
   { key: "reports.read", module: "Reports", label: "View reports" },

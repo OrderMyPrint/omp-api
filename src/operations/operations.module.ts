@@ -9,5 +9,6 @@ import { ShipmentsService } from "./shipments.service";
   imports: [AuthModule],
   controllers: [AdminProductionController, AdminShipmentsController],
   providers: [ProductionService, ShipmentsService],
+  exports: [ProductionService],
 })
 export class OperationsModule {}

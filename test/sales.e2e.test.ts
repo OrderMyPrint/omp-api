@@ -162,6 +162,51 @@ describe("quotations (AD-QUO-01/02)", () => {
     await send(sales, "put", `/api/v1/admin/quotes/${webQuoteId}/lines`, { lines: [] }).expect(409);
   });
 
+  it("turns an accepted quotation into one order at the prices that were sent", async () => {
+    const billingAddress = {
+      name: "Asha Rao",
+      line1: "1 Test Road",
+      city: "Pune",
+      state: "Maharashtra",
+      pincode: "411001",
+    };
+    const before = (await sales.agent.get(`/api/v1/admin/quotes/${webQuoteId}`).expect(200)).body;
+    const sent = before.revisions[0].snapshot.totals;
+    const url = `/api/v1/admin/quotes/${webQuoteId}/convert`;
+    await send(editor, "post", url, { billingAddress }).expect(403);
+    const res = await send(sales, "post", url, { billingAddress }).expect(200);
+    expect(res.body.status).toBe("CONVERTED");
+    expect(res.body.order.orderNumber).toMatch(/^OMP-\d{4}-\d{6}$/);
+    await send(sales, "post", url, { billingAddress }).expect(409);
+
+    const order = (await sales.agent.get(`/api/v1/admin/orders/${res.body.order.id}`).expect(200)).body;
+    expect(order).toMatchObject({ status: "AWAITING_PAYMENT", quote: { id: webQuoteId, number: before.number } });
+    expect(order.totals).toMatchObject({ total: sent.total });
+    expect(order.items).toHaveLength(before.revisions[0].snapshot.lines.length);
+  });
+
+  it("expires a sent quotation after its last valid day, and lets staff review it again", async () => {
+    const created = (
+      await send(sales, "post", "/api/v1/admin/quotes", {
+        contact: { name: "Late Buyer", phone: "9876500044", email: "late@example.com" },
+      }).expect(201)
+    ).body;
+    const { gstRates } = (await sales.agent.get("/api/v1/admin/quotes/options").expect(200)).body;
+    const base = `/api/v1/admin/quotes/${created.id}`;
+    await send(sales, "put", `${base}/lines`, {
+      lines: [{ description: "Custom boxes", quantity: 10, unitPrice: "50", gstRate: gstRates[0] }],
+    }).expect(200);
+    const validUntil = new Date(Date.now() + 5 * 86400_000).toISOString().slice(0, 10);
+    await send(sales, "patch", base, { validUntil }).expect(200);
+    await send(sales, "post", `${base}/remind`).expect(409); // not sent yet
+    await send(sales, "post", `${base}/send`).expect(200);
+    expect((await send(sales, "post", `${base}/remind`).expect(200)).body.sentTo).toBe("late@example.com");
+    await prisma.quote.update({ where: { id: created.id }, data: { validUntil: new Date("2026-01-01") } });
+    expect((await sales.agent.get(base).expect(200)).body.status).toBe("EXPIRED");
+    await send(sales, "post", `${base}/move`, { status: "ACCEPTED" }).expect(409);
+    await send(sales, "post", `${base}/move`, { status: "UNDER_REVIEW" }).expect(200);
+  });
+
   it("lets staff start a quotation themselves", async () => {
     const res = await send(sales, "post", "/api/v1/admin/quotes", {
       contact: { name: "Rahul Verma", phone: "+91 91234 00022" },

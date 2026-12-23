@@ -1,6 +1,7 @@
 import { Module } from "@nestjs/common";
 import { APP_GUARD } from "@nestjs/core";
 import { ThrottlerGuard, ThrottlerModule } from "@nestjs/throttler";
+import { ArtworkModule } from "./artwork/artwork.module";
 import { AuthModule } from "./auth/auth.module";
 import { CatalogueModule } from "./catalogue/catalogue.module";
 import { CommerceModule } from "./commerce/commerce.module";
@@ -9,11 +10,13 @@ import { EmailModule } from "./email/email.module";
 import { FinanceModule } from "./finance/finance.module";
 import { HealthController } from "./health/health.controller";
 import { InsightsModule } from "./insights/insights.module";
+import { InvoicesModule } from "./invoices/invoices.module";
 import { LaunchModule } from "./launch/launch.module";
 import { OperationsModule } from "./operations/operations.module";
 import { PricingModule } from "./pricing/pricing.module";
 import { PrismaModule } from "./prisma/prisma.module";
 import { SalesModule } from "./sales/sales.module";
+import { StorageModule } from "./storage/storage.module";
 
 @Module({
   imports: [
@@ -27,13 +30,16 @@ import { SalesModule } from "./sales/sales.module";
     }),
     PrismaModule,
     EmailModule,
+    StorageModule,
     CatalogueModule,
     PricingModule,
     AuthModule,
     ContentModule,
     SalesModule,
     OperationsModule,
+    ArtworkModule,
     FinanceModule,
+    InvoicesModule,
     InsightsModule,
     LaunchModule,
   ],

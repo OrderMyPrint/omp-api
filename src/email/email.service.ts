@@ -1,5 +1,7 @@
-import { Injectable, Logger } from "@nestjs/common";
+import { Injectable, Logger, Optional } from "@nestjs/common";
+import { PrismaService } from "../prisma/prisma.service";
 import { isProductionDeployment } from "../providers/providers";
+import { applyWording, templateInfo } from "./registry";
 import type { RenderedEmail } from "./templates";
 
 /**
@@ -57,7 +59,7 @@ export class EmailService {
   /** Console provider only: what would have been sent, newest last (tests read this). */
   readonly outbox: (EmailMessage & { fromAddress: string })[] = [];
 
-  constructor() {
+  constructor(@Optional() private readonly prisma?: PrismaService) {
     const choice = (process.env.EMAIL_PROVIDER ?? "").trim().toLowerCase();
     const domain = (process.env.EMAIL_DOMAIN ?? "").trim().toLowerCase();
     this.configError = null;
@@ -164,9 +166,32 @@ export class EmailService {
     return domain ? this.addresses(domain).inboxes[which] : null;
   }
 
+  /** Sends a notice to each active staff member with this role (pre-press, finance…). */
+  async sendToRole(role: string, message: Omit<EmailMessage, "to">) {
+    const staff = await this.prisma?.user.findMany({
+      where: { kind: "STAFF", staffStatus: "ACTIVE", email: { not: null }, role: { key: role } },
+      select: { id: true, email: true },
+      take: 20,
+    });
+    await Promise.all(
+      (staff ?? []).map((s) =>
+        this.send({
+          ...message,
+          to: s.email!,
+          idempotencyKey: message.idempotencyKey && `${message.idempotencyKey}/${s.id}`,
+        }),
+      ),
+    );
+  }
+
   /** Sends one email. Resolves true when the provider accepted it; never throws. */
   async send(message: EmailMessage): Promise<boolean> {
-    const result = await this.deliver(message);
+    const info = templateInfo(message.tag);
+    const saved = info?.sample
+      ? await this.prisma?.emailTemplate.findUnique({ where: { tag: message.tag } }).catch(() => null)
+      : null;
+    if (info?.optional && !(saved?.enabled ?? !info.offByDefault)) return false; // switched off in Settings
+    const result = await this.deliver({ ...message, ...applyWording(message, saved) });
     if (!result.ok) this.logger.warn(`"${message.tag}" email not sent: ${result.reason}`);
     return result.ok;
   }

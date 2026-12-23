@@ -281,8 +281,7 @@ export class AdminContentController {
   @Post("media")
   @RequirePermissions("media.write")
   @ApiOperation({
-    summary:
-      "Register an image already shipped with the storefront (/images/…). Uploads arrive with object storage (D-05).",
+    summary: "Register an image already shipped with the storefront (/images/…). New images use media/uploads.",
   })
   registerMedia(@Body() body: unknown, @Staff() s: StaffContext, @Req() req: Request) {
     const input = z
@@ -299,6 +298,32 @@ export class AdminContentController {
       .strict()
       .parse(body);
     return this.content.registerMedia(s, input, ctxOf(req));
+  }
+
+  @Post("media/uploads")
+  @RequirePermissions("media.write")
+  @ApiOperation({ summary: "Start an image upload: returns a signed link to PUT the file to (PNG, JPG, WebP, 10 MB)" })
+  startMedia(@Body() body: unknown) {
+    const input = z
+      .object({ fileName: z.string().trim().min(3).max(120), sizeBytes: z.number().int().positive() })
+      .strict()
+      .parse(body);
+    return this.content.startMediaUpload(input);
+  }
+
+  @Post("media/uploads/complete")
+  @RequirePermissions("media.write")
+  @ApiOperation({ summary: "Check the uploaded image and add it to the library" })
+  completeMedia(@Body() body: unknown, @Staff() s: StaffContext, @Req() req: Request) {
+    const input = z
+      .object({
+        key: z.string().regex(/^media\/[0-9a-f-]{36}\/[A-Za-z0-9._-]+$/, "Not a valid upload"),
+        fileName: z.string().trim().min(1).max(120),
+        alt: z.string().trim().max(300),
+      })
+      .strict()
+      .parse(body);
+    return this.content.completeMediaUpload(s, input, ctxOf(req));
   }
 
   @Patch("media/:id")

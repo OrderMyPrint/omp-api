@@ -40,7 +40,8 @@ export class AdminProductionController {
     const input = z
       .object({
         orderItemId: uuid,
-        artworkChecked: z.boolean(),
+        /** No longer used: artwork is approved in Artwork review. Accepted so an open admin tab keeps working. */
+        artworkChecked: z.boolean().optional(),
         artworkNote: short(500).optional(),
         dueOn: day.optional(),
         station: short(60).optional(),
@@ -75,7 +76,7 @@ export class AdminProductionController {
     const input = z
       .object({
         result: z.enum(["PASS", "FAIL"]),
-        checklist: z.record(z.string().max(40), z.boolean()),
+        checklist: z.record(z.string().max(120), z.boolean()),
         notes: short(1000).optional(),
       })
       .strict()
@@ -156,6 +157,21 @@ export class AdminShipmentsController {
   @RequirePermissions("shipments.write")
   dispatch(@Param("id") id: string, @Staff() s: StaffContext, @Req() req: Request) {
     return this.shipments.dispatch(s, uuid.parse(id), ctxOf(req));
+  }
+
+  @Post(":id/progress")
+  @HttpCode(200)
+  @RequirePermissions("shipments.write")
+  @ApiOperation({ summary: "Record courier progress: in transit, out for delivery, problem, delivered or returned" })
+  progress(@Param("id") id: string, @Body() body: unknown, @Staff() s: StaffContext, @Req() req: Request) {
+    const input = z
+      .object({
+        status: z.enum(["IN_TRANSIT", "OUT_FOR_DELIVERY", "EXCEPTION", "DELIVERED", "RETURNED"]),
+        note: short(500).optional(),
+      })
+      .strict()
+      .parse(body);
+    return this.shipments.progress(s, uuid.parse(id), input, ctxOf(req));
   }
 
   @Post(":id/deliver")

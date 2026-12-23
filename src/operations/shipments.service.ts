@@ -1,15 +1,36 @@
 import { Injectable, Optional } from "@nestjs/common";
-import type { Prisma } from "@prisma/client";
+import type { Prisma, ShipmentStatus } from "@prisma/client";
 import { AuditService, type AuditContext } from "../auth/audit.service";
 import type { StaffContext } from "../auth/auth.service";
 import { ProblemException } from "../common/problem";
 import { EmailService } from "../email/email.service";
+import { orderDelivered } from "../email/order-templates";
 import { orderDispatched } from "../email/templates";
 import { PrismaService } from "../prisma/prisma.service";
+
+/** Courier progress staff can record once a shipment has left (functional spec 3.6). */
+const NEXT: Record<ShipmentStatus, ShipmentStatus[]> = {
+  PACKED: [],
+  DISPATCHED: ["IN_TRANSIT", "OUT_FOR_DELIVERY", "DELIVERED", "EXCEPTION", "RETURNED"],
+  IN_TRANSIT: ["OUT_FOR_DELIVERY", "DELIVERED", "EXCEPTION", "RETURNED"],
+  OUT_FOR_DELIVERY: ["DELIVERED", "EXCEPTION", "RETURNED"],
+  EXCEPTION: ["IN_TRANSIT", "OUT_FOR_DELIVERY", "DELIVERED", "RETURNED"],
+  DELIVERED: [],
+  RETURNED: [],
+};
+export type Progress = "IN_TRANSIT" | "OUT_FOR_DELIVERY" | "EXCEPTION" | "DELIVERED" | "RETURNED";
+const PROGRESS_TEXT: Record<Progress, string> = {
+  IN_TRANSIT: "is in transit",
+  OUT_FOR_DELIVERY: "is out for delivery",
+  EXCEPTION: "has a delivery problem",
+  DELIVERED: "delivered",
+  RETURNED: "came back to us",
+};
 
 const include = {
   order: { select: { id: true, orderNumber: true, contact: true, companyName: true, shippingAddress: true } },
   items: { include: { orderItem: { select: { productName: true, quantity: true } } } },
+  events: { orderBy: { at: "desc" } },
 } satisfies Prisma.ShipmentInclude;
 type Row = Prisma.ShipmentGetPayload<{ include: typeof include }>;
 
@@ -40,6 +61,8 @@ export class ShipmentsService {
         customer: s.order.companyName ?? (s.order.contact as { name: string }).name,
         shippingAddress: s.order.shippingAddress,
       },
+      nextStatuses: NEXT[s.status],
+      events: s.events.map((e) => ({ status: e.status, note: e.note, at: e.at })),
       items: s.items.map((i) => ({
         orderItemId: i.orderItemId,
         product: i.orderItem.productName,
@@ -60,11 +83,14 @@ export class ShipmentsService {
     return { shipments: rows.map((s) => this.view(s)), carriers: carriers.map((c) => c.carrier!) };
   }
 
-  /** What is left to ship for an order: quality-checked quantities not yet in a shipment. */
+  /** What is left to ship: quality-checked quantities not in a shipment. A returned shipment can be packed again. */
   private async remaining(tx: Prisma.TransactionClient | PrismaService, orderId: string) {
     const items = await tx.orderItem.findMany({
       where: { orderId, status: "ACTIVE" },
-      include: { job: { select: { status: true, number: true } }, shipmentItems: { select: { quantity: true } } },
+      include: {
+        job: { select: { status: true, number: true } },
+        shipmentItems: { where: { shipment: { status: { not: "RETURNED" } } }, select: { quantity: true } },
+      },
       orderBy: { id: "asc" },
     });
     return items.map((i) => {
@@ -193,8 +219,8 @@ export class ShipmentsService {
   ) {
     const s = await this.prisma.shipment.findUnique({ where: { id } });
     if (!s) throw new ProblemException(404, "SHIPMENT_NOT_FOUND", "Shipment not found");
-    if (s.status === "DELIVERED")
-      throw new ProblemException(409, "SHIPMENT_CLOSED", "A delivered shipment can't be changed");
+    if (s.status === "DELIVERED" || s.status === "RETURNED")
+      throw new ProblemException(409, "SHIPMENT_CLOSED", "A delivered or returned shipment can't be changed");
     await this.prisma.shipment.update({ where: { id }, data: input });
     await this.audit.record(
       { ...ctx, actorId: actor.user.id },
@@ -238,7 +264,7 @@ export class ShipmentsService {
     const [order, left, shipments] = await Promise.all([
       tx.order.findUniqueOrThrow({ where: { id: orderId } }),
       this.remaining(tx, orderId),
-      tx.shipment.findMany({ where: { orderId } }),
+      tx.shipment.findMany({ where: { orderId, status: { not: "RETURNED" } } }),
     ]);
     const allPacked = left.length > 0 && left.every((i) => i.shipped >= i.ordered);
     if (!allPacked || !shipments.length) return;
@@ -271,6 +297,7 @@ export class ShipmentsService {
     await this.prisma.$transaction(
       async (tx) => {
         await tx.shipment.update({ where: { id }, data: { status: "DISPATCHED", dispatchedAt: new Date() } });
+        await tx.shipmentEvent.create({ data: { shipmentId: id, status: "DISPATCHED", actorId: actor.user.id } });
         await tx.orderEvent.create({
           data: {
             orderId: s.orderId,
@@ -309,19 +336,35 @@ export class ShipmentsService {
     return this.get(id);
   }
 
-  async deliver(actor: StaffContext, id: string, ctx: AuditContext) {
-    const s = await this.prisma.shipment.findUnique({ where: { id } });
+  /** Records where a dispatched shipment is. Delivery tells the customer; a problem or return needs a note. */
+  async progress(actor: StaffContext, id: string, input: { status: Progress; note?: string }, ctx: AuditContext) {
+    const s = await this.prisma.shipment.findUnique({ where: { id }, include: { order: true } });
     if (!s) throw new ProblemException(404, "SHIPMENT_NOT_FOUND", "Shipment not found");
-    if (s.status !== "DISPATCHED")
-      throw new ProblemException(409, "NOT_DISPATCHED", "Only a dispatched shipment can be marked delivered");
+    if (!NEXT[s.status].includes(input.status))
+      throw new ProblemException(
+        409,
+        s.status === "PACKED" ? "NOT_DISPATCHED" : "MOVE_NOT_ALLOWED",
+        s.status === "PACKED"
+          ? "Dispatch the shipment first"
+          : `A shipment that ${PROGRESS_TEXT[s.status as Progress] ?? "was dispatched"} can't be changed to this`,
+      );
+    const note = input.note?.trim() || null;
+    if ((input.status === "EXCEPTION" || input.status === "RETURNED") && (note ?? "").length < 5)
+      throw new ProblemException(400, "NOTE_REQUIRED", "Say what happened so the team can follow up");
     await this.prisma.$transaction(
       async (tx) => {
-        await tx.shipment.update({ where: { id }, data: { status: "DELIVERED", deliveredAt: new Date() } });
+        const { count } = await tx.shipment.updateMany({
+          where: { id, status: s.status },
+          data: { status: input.status, deliveredAt: input.status === "DELIVERED" ? new Date() : null },
+        });
+        if (!count) throw new ProblemException(409, "CHANGED", "This shipment has just been updated by someone else");
+        await tx.shipmentEvent.create({ data: { shipmentId: id, status: input.status, note, actorId: actor.user.id } });
         await tx.orderEvent.create({
           data: {
             orderId: s.orderId,
-            kind: "shipment.delivered",
-            message: `Shipment ${s.number} delivered`,
+            kind: `shipment.${input.status.toLowerCase()}`,
+            message: `Shipment ${s.number} ${PROGRESS_TEXT[input.status]}`,
+            detail: note ? { note } : undefined,
             actorKind: "staff",
             actorId: actor.user.id,
           },
@@ -329,14 +372,31 @@ export class ShipmentsService {
         await this.syncOrder(tx, s.orderId);
         await this.audit.record(
           { ...ctx, actorId: actor.user.id },
-          "shipment.delivered",
+          `shipment.${input.status.toLowerCase()}`,
           { type: "shipment", id },
-          undefined,
+          { before: { status: s.status }, after: { status: input.status, note } },
           tx,
         );
       },
       { timeout: 20_000 },
     );
+    const contact = s.order.contact as { name?: string; email?: string | null } | null;
+    if (input.status === "DELIVERED" && contact?.email)
+      await this.email?.send({
+        ...orderDelivered({
+          name: contact.name ?? "",
+          orderNumber: s.order.orderNumber,
+          shipmentNumber: s.number,
+        }),
+        from: "noreply",
+        replyToTeam: "support",
+        to: contact.email,
+        idempotencyKey: `shipment-delivered/${s.number}`,
+      });
     return this.get(id);
+  }
+
+  deliver(actor: StaffContext, id: string, ctx: AuditContext) {
+    return this.progress(actor, id, { status: "DELIVERED" }, ctx);
   }
 }

@@ -16,6 +16,7 @@ import { ApiOperation, ApiTags } from "@nestjs/swagger";
 import { Throttle } from "@nestjs/throttler";
 import type { Request } from "express";
 import { z } from "zod";
+import { address } from "../commerce/commerce.controllers";
 import type { StaffContext } from "../auth/auth.service";
 import { clientIp, userAgent } from "../auth/session";
 import { RequirePermissions, RequireStepUp, Staff, StaffGuard } from "../auth/staff.guard";
@@ -193,6 +194,23 @@ export class AdminQuotesController {
       .strict()
       .parse(body);
     return this.quotes.move(s, uuid.parse(id), status, ctxOf(req));
+  }
+
+  @Post(":id/remind")
+  @HttpCode(200)
+  @RequirePermissions("quotes.write")
+  @ApiOperation({ summary: "Email the customer a reminder of a sent quotation (one a day at most)" })
+  remind(@Param("id") id: string, @Staff() s: StaffContext, @Req() req: Request) {
+    return this.quotes.remind(s, uuid.parse(id), ctxOf(req));
+  }
+
+  @Post(":id/convert")
+  @HttpCode(200)
+  @RequirePermissions("quotes.write")
+  @ApiOperation({ summary: "Create the order for an accepted quotation, at the prices that were sent" })
+  convert(@Param("id") id: string, @Body() body: unknown, @Staff() s: StaffContext, @Req() req: Request) {
+    const input = z.object({ billingAddress: address, shippingAddress: address.optional() }).strict().parse(body);
+    return this.quotes.convert(s, uuid.parse(id), input, ctxOf(req));
   }
 }
 

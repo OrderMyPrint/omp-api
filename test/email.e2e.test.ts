@@ -3,6 +3,8 @@ import type { INestApplication } from "@nestjs/common";
 import request from "supertest";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { EmailService } from "../src/email/email.service";
+import { EMAIL_TEMPLATES, applyWording, defaultWording, placeholders } from "../src/email/registry";
+import { MESSAGE } from "../src/email/templates";
 import * as T from "../src/email/templates";
 import { createApp } from "../src/setup";
 
@@ -149,5 +151,22 @@ describe("email (D-07)", () => {
         expiresAt: at.toISOString(),
       }).html,
     ).not.toContain("javascript:");
+  });
+
+  it("renders every editable email with its placeholders and no leftover markers", () => {
+    for (const t of EMAIL_TEMPLATES.filter((x) => x.sample)) {
+      const sample = t.sample!();
+      expect(sample.tag).toBe(t.tag);
+      const wording = defaultWording(sample);
+      expect(wording.message.length).toBeGreaterThan(10);
+      const known = Object.keys(sample.vars ?? {});
+      expect(placeholders(`${wording.subject} ${wording.message}`).filter((p) => !known.includes(p))).toEqual([]);
+      const sent = applyWording(sample, null);
+      for (const mark of [...MESSAGE.html, ...MESSAGE.text]) {
+        expect(sent.html).not.toContain(mark);
+        expect(sent.text).not.toContain(mark);
+      }
+    }
+    expect(new Set(EMAIL_TEMPLATES.map((t) => t.tag)).size).toBe(EMAIL_TEMPLATES.length);
   });
 });

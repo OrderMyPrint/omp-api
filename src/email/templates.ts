@@ -4,7 +4,14 @@
  * the storefront's tokens. Every value from a person or the database is escaped.
  */
 import { adminUrl, storefrontUrl } from "../common/public-urls";
-export type RenderedEmail = { tag: string; subject: string; html: string; text: string };
+export type RenderedEmail = {
+  tag: string;
+  subject: string;
+  html: string;
+  text: string;
+  /** Values staff wording can use as {first_name}, {order_number}… (customer emails only). */
+  vars?: Record<string, string>;
+};
 
 const C = {
   canvas: "#f3f2ee",
@@ -42,10 +49,10 @@ function safeUrl(url: string) {
 
 export { adminUrl, storefrontUrl };
 
-const inr = (amount: string | number) =>
+export const inr = (amount: string | number) =>
   `₹${Number(amount).toLocaleString("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
 
-const dateText = (iso: string | Date) =>
+export const dateText = (iso: string | Date) =>
   new Date(iso).toLocaleDateString("en-IN", {
     day: "numeric",
     month: "long",
@@ -53,7 +60,7 @@ const dateText = (iso: string | Date) =>
     timeZone: "Asia/Kolkata",
   });
 
-const dateTimeText = (iso: string | Date) =>
+export const dateTimeText = (iso: string | Date) =>
   new Date(iso).toLocaleString("en-IN", {
     day: "numeric",
     month: "short",
@@ -65,23 +72,23 @@ const dateTimeText = (iso: string | Date) =>
 
 // ----------------------------------------------------------------- building blocks
 
-const h1 = (text: string) =>
+export const h1 = (text: string) =>
   `<h1 style="margin:0 0 12px;font-family:${HEAD};font-size:22px;line-height:1.3;font-weight:700;color:${C.navy};">${esc(text)}</h1>`;
 
-const p = (html: string, extra = "") =>
+export const p = (html: string, extra = "") =>
   `<p style="margin:0 0 14px;font-family:${BODY};font-size:15px;line-height:1.6;color:${C.body};${extra}">${html}</p>`;
 
-const small = (html: string) =>
+export const small = (html: string) =>
   `<p style="margin:0 0 10px;font-family:${BODY};font-size:13px;line-height:1.55;color:${C.muted};">${html}</p>`;
 
-const button = (label: string, url: string) => `
+export const button = (label: string, url: string) => `
 <table role="presentation" cellpadding="0" cellspacing="0" border="0" style="margin:6px 0 20px;">
   <tr><td align="center" bgcolor="${C.navy}" style="border-radius:8px;">
     <a href="${esc(safeUrl(url))}" target="_blank" style="display:inline-block;padding:13px 24px;font-family:${HEAD};font-size:15px;font-weight:600;line-height:1;color:#ffffff;text-decoration:none;border-radius:8px;">${esc(label)}</a>
   </td></tr>
 </table>`;
 
-const linkFallback = (url: string) => {
+export const linkFallback = (url: string) => {
   const safe = safeUrl(url);
   return safe === "#"
     ? ""
@@ -90,7 +97,7 @@ const linkFallback = (url: string) => {
       );
 };
 
-const note = (html: string, tone: "info" | "warn" | "accent" = "info") => {
+export const note = (html: string, tone: "info" | "warn" | "accent" = "info") => {
   const bg = tone === "warn" ? C.warnBg : tone === "accent" ? C.accentBg : C.infoBg;
   const fg = tone === "warn" ? C.warnFg : C.body;
   return `
@@ -100,7 +107,7 @@ const note = (html: string, tone: "info" | "warn" | "accent" = "info") => {
 };
 
 /** Two-column label/value rows. */
-const facts = (rows: [string, string | null | undefined][]) => {
+export const facts = (rows: [string, string | null | undefined][]) => {
   const shown = rows.filter(([, v]) => v !== null && v !== undefined && v !== "");
   return `
 <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="margin:4px 0 18px;border-top:1px solid ${C.border};">
@@ -124,7 +131,7 @@ export type Totals = {
   total: string;
 };
 
-const lineTable = (lines: Line[], totals?: Totals) => {
+export const lineTable = (lines: Line[], totals?: Totals) => {
   const priced = lines.some((l) => l.amount);
   const row = (l: Line) => `<tr>
     <td style="padding:10px 8px 10px 0;border-bottom:1px solid ${C.border};font-family:${BODY};font-size:14px;line-height:1.45;color:${C.body};vertical-align:top;">${esc(l.description)}${
@@ -158,7 +165,7 @@ const lineTable = (lines: Line[], totals?: Totals) => {
 </table>`;
 };
 
-const linesText = (lines: Line[], totals?: Totals) =>
+export const linesText = (lines: Line[], totals?: Totals) =>
   [
     ...lines.map(
       (l) =>
@@ -168,7 +175,7 @@ const linesText = (lines: Line[], totals?: Totals) =>
   ].join("\n");
 
 /** The shared frame: CMYK stripe, logo, content, footer saying why the email was sent. */
-function layout(opts: { title: string; preheader: string; body: string; footer: string }) {
+export function layout(opts: { title: string; preheader: string; body: string; footer: string }) {
   const site = storefrontUrl();
   const stripe = [C.cyan, C.magenta, C.yellow, C.navy]
     .map(
@@ -205,9 +212,15 @@ function layout(opts: { title: string; preheader: string; body: string; footer: 
 </html>`;
 }
 
-const textFrame = (lines: string[]) => [...lines, "", "—", "Order My Print", storefrontUrl()].join("\n");
+export const textFrame = (lines: string[]) => [...lines, "", "—", "Order My Print", storefrontUrl()].join("\n");
 
-const firstName = (name: string) => name.trim().split(/\s+/)[0] || "there";
+/** Marks the part of an email staff can reword in Settings: plain paragraphs, no markup. */
+export const MESSAGE = { html: ["<!--message-->", "<!--/message-->"], text: ["\u0002", "\u0003"] } as const;
+export const messageHtml = (paragraphs: string[]) =>
+  MESSAGE.html[0] + paragraphs.map((t) => p(esc(t).replace(/\n/g, "<br>"))).join("") + MESSAGE.html[1];
+export const messageText = (paragraphs: string[]) => MESSAGE.text[0] + paragraphs.join("\n\n") + MESSAGE.text[1];
+
+export const firstName = (name: string) => name.trim().split(/\s+/)[0] || "there";
 
 // ----------------------------------------------------------------- staff (noreply@)
 
@@ -335,7 +348,11 @@ export function quoteRequestReceived(d: {
   needBy?: string | null;
 }): RenderedEmail {
   const subject = `We've received your quotation request ${d.number}`;
+  const message = [
+    `Hi ${firstName(d.name)}, we've received your quotation request. Our sales team will check the details and reply with prices.`,
+  ];
   return {
+    vars: { first_name: firstName(d.name), quote_number: d.number },
     tag: "quote_request_received",
     subject,
     html: layout({
@@ -343,9 +360,7 @@ export function quoteRequestReceived(d: {
       preheader: `Reference ${d.number}. Our sales team will reply with prices.`,
       body:
         h1("Thanks — your request is in") +
-        p(
-          `Hi ${esc(firstName(d.name))}, we've received your quotation request. Our sales team will check the details and reply with prices.`,
-        ) +
+        messageHtml(message) +
         facts([
           ["Reference", d.number],
           ["Needed by", d.needBy ? dateText(d.needBy) : null],
@@ -355,9 +370,7 @@ export function quoteRequestReceived(d: {
       footer: "You're getting this because you asked for a quotation on the Order My Print website.",
     }),
     text: textFrame([
-      `Hi ${firstName(d.name)},`,
-      "",
-      "We've received your quotation request. Our sales team will check the details and reply with prices.",
+      messageText(message),
       "",
       `Reference: ${d.number}`,
       ...(d.needBy ? [`Needed by: ${dateText(d.needBy)}`] : []),
@@ -434,7 +447,16 @@ export function quoteSent(d: {
   validUntil: string | Date;
 }): RenderedEmail {
   const subject = `Your quotation ${d.number}${d.revision > 1 ? ` (revision ${d.revision})` : ""} from Order My Print`;
+  const message = [
+    `Hi ${firstName(d.name)}, here are our prices for your request${d.companyName ? ` for ${d.companyName}` : ""}.`,
+  ];
   return {
+    vars: {
+      first_name: firstName(d.name),
+      quote_number: d.number,
+      total: inr(d.totals.total),
+      valid_until: dateText(d.validUntil),
+    },
     tag: "quote_sent",
     subject,
     html: layout({
@@ -442,9 +464,7 @@ export function quoteSent(d: {
       preheader: `Total ${inr(d.totals.total)} including GST · valid until ${dateText(d.validUntil)}`,
       body:
         h1(d.revision > 1 ? "Your updated quotation" : "Your quotation") +
-        p(
-          `Hi ${esc(firstName(d.name))}, here are our prices for your request${d.companyName ? ` for <strong>${esc(d.companyName)}</strong>` : ""}.`,
-        ) +
+        messageHtml(message) +
         facts([
           ["Quotation", d.revision > 1 ? `${d.number} · revision ${d.revision}` : d.number],
           ["Valid until", dateText(d.validUntil)],
@@ -457,9 +477,7 @@ export function quoteSent(d: {
       footer: `You're getting this because you asked Order My Print for a quotation (${esc(d.number)}).`,
     }),
     text: textFrame([
-      `Hi ${firstName(d.name)},`,
-      "",
-      `Here are our prices for your request${d.companyName ? ` for ${d.companyName}` : ""}.`,
+      messageText(message),
       `Quotation: ${d.number}${d.revision > 1 ? ` (revision ${d.revision})` : ""}`,
       `Valid until: ${dateText(d.validUntil)}`,
       "",
@@ -481,7 +499,9 @@ export function orderConfirmed(d: {
 }): RenderedEmail {
   const subject = `Order ${d.orderNumber} confirmed — payment received`;
   const track = `${storefrontUrl()}/track`;
+  const message = [`Hi ${firstName(d.name)}, we've received your payment for order ${d.orderNumber}.`];
   return {
+    vars: { first_name: firstName(d.name), order_number: d.orderNumber, total: inr(d.totals.total) },
     tag: "order_confirmed",
     subject,
     html: layout({
@@ -489,9 +509,7 @@ export function orderConfirmed(d: {
       preheader: `We've received ${inr(d.totals.total)}. Next: artwork check, then printing.`,
       body:
         h1("Thank you — your order is confirmed") +
-        p(
-          `Hi ${esc(firstName(d.name))}, we've received your payment for order <strong>${esc(d.orderNumber)}</strong>.`,
-        ) +
+        messageHtml(message) +
         lineTable(d.lines, d.totals) +
         facts([["Delivering to", d.shipTo]]) +
         p(
@@ -504,9 +522,7 @@ export function orderConfirmed(d: {
       footer: "You're getting this because you placed an order on the Order My Print website.",
     }),
     text: textFrame([
-      `Hi ${firstName(d.name)},`,
-      "",
-      `We've received your payment for order ${d.orderNumber}.`,
+      messageText(message),
       "",
       linesText(d.lines, d.totals),
       ...(d.shipTo ? ["", `Delivering to: ${d.shipTo}`] : []),
@@ -527,7 +543,14 @@ export function orderDispatched(d: {
 }): RenderedEmail {
   const subject = `Order ${d.orderNumber} is on its way`;
   const track = `${storefrontUrl()}/track`;
+  const message = [`Hi ${firstName(d.name)}, your prints have left our workshop.`];
   return {
+    vars: {
+      first_name: firstName(d.name),
+      order_number: d.orderNumber,
+      courier: d.carrier,
+      tracking_number: d.awb,
+    },
     tag: "order_dispatched",
     subject,
     html: layout({
@@ -535,7 +558,7 @@ export function orderDispatched(d: {
       preheader: `Sent with ${d.carrier}, tracking number ${d.awb}.`,
       body:
         h1("Your order is on its way") +
-        p(`Hi ${esc(firstName(d.name))}, your prints have left our workshop.`) +
+        messageHtml(message) +
         facts([
           ["Order", d.orderNumber],
           ["Shipment", d.shipmentNumber],
@@ -547,9 +570,7 @@ export function orderDispatched(d: {
       footer: "You're getting this because you placed an order on the Order My Print website.",
     }),
     text: textFrame([
-      `Hi ${firstName(d.name)},`,
-      "",
-      "Your prints have left our workshop.",
+      messageText(message),
       `Order: ${d.orderNumber}`,
       `Shipment: ${d.shipmentNumber}`,
       `Courier: ${d.carrier}`,
@@ -573,7 +594,11 @@ export type ContactTopic = keyof typeof CONTACT_TOPICS;
 
 export function contactReceived(d: { name: string; topic: ContactTopic; message: string }): RenderedEmail {
   const subject = "We've got your message";
+  const message = [
+    `Hi ${firstName(d.name)}, our support team will read it and reply to this email or call you on the number you gave.`,
+  ];
   return {
+    vars: { first_name: firstName(d.name) },
     tag: "contact_received",
     subject,
     html: layout({
@@ -581,9 +606,7 @@ export function contactReceived(d: { name: string; topic: ContactTopic; message:
       preheader: "Thanks for writing to Order My Print. We'll reply soon.",
       body:
         h1("Thanks — we've got your message") +
-        p(
-          `Hi ${esc(firstName(d.name))}, our support team will read it and reply to this email or call you on the number you gave.`,
-        ) +
+        messageHtml(message) +
         facts([
           ["About", CONTACT_TOPICS[d.topic]],
           ["Your message", d.message],
@@ -591,15 +614,7 @@ export function contactReceived(d: { name: string; topic: ContactTopic; message:
         small("Need to add something? Reply to this email."),
       footer: "You're getting this because you sent a message from the Order My Print contact page.",
     }),
-    text: textFrame([
-      `Hi ${firstName(d.name)},`,
-      "",
-      "Thanks — we've got your message. Our support team will reply to this email or call you on the number you gave.",
-      "",
-      `About: ${CONTACT_TOPICS[d.topic]}`,
-      "Your message:",
-      d.message,
-    ]),
+    text: textFrame([messageText(message), "", `About: ${CONTACT_TOPICS[d.topic]}`, "Your message:", d.message]),
   };
 }
 
@@ -672,17 +687,3 @@ export function testEmail(d: { name: string; sender: string; at: Date }): Render
     ]),
   };
 }
-
-/** Names shown in admin Settings, in the order customers and staff meet them. */
-export const EMAIL_TEMPLATES: { tag: string; name: string; from: "noreply" | "support" | "sales"; to: string }[] = [
-  { tag: "quote_request_received", name: "Quotation request received", from: "sales", to: "Customer" },
-  { tag: "quote_request_alert", name: "New quotation request", from: "noreply", to: "Sales inbox" },
-  { tag: "quote_sent", name: "Quotation sent", from: "sales", to: "Customer" },
-  { tag: "order_confirmed", name: "Order confirmed (payment received)", from: "noreply", to: "Customer" },
-  { tag: "order_dispatched", name: "Order dispatched", from: "noreply", to: "Customer" },
-  { tag: "contact_received", name: "Message received", from: "support", to: "Customer" },
-  { tag: "contact_alert", name: "New website message", from: "noreply", to: "Support inbox" },
-  { tag: "staff_invite", name: "Staff invitation", from: "noreply", to: "Staff" },
-  { tag: "staff_password_reset", name: "Password reset link", from: "noreply", to: "Staff" },
-  { tag: "staff_password_changed", name: "Password changed notice", from: "noreply", to: "Staff" },
-];

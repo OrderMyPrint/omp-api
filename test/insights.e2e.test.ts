@@ -4,6 +4,8 @@ import { PrismaClient } from "@prisma/client";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { istDay } from "../src/commerce/coupons.service";
 import { periodRange } from "../src/insights/insights.service";
+import { EmailService } from "../src/email/email.service";
+import { orderPlaced } from "../src/email/order-templates";
 import { createApp } from "../src/setup";
 import { nextCode, signedInStaff, type Signed } from "./helpers";
 
@@ -132,6 +134,7 @@ describe("order flow (AD-MAP-01, without the map until D-27)", () => {
     expect(flow.stages.map((s: { key: string }) => s.key)).toEqual([
       "placed",
       "paid",
+      "artwork",
       "production",
       "qc",
       "ready",
@@ -209,7 +212,85 @@ describe("settings (AD-SET-01)", () => {
         grievanceOfficer: null,
       }).expect(200)
     ).body;
-    expect(cleared.business).toEqual({ legalName: null, gstin: null, registeredAddress: null, grievanceOfficer: null });
+    expect(cleared.business).toEqual({
+      legalName: null,
+      gstin: null,
+      registeredAddress: null,
+      grievanceOfficer: null,
+      invoicePrefix: null,
+      creditNotePrefix: null,
+    });
+  });
+
+  it("rewords an email with known placeholders only, switches optional ones off, and goes back to the default", async () => {
+    const base = "/api/v1/admin/settings/email/templates";
+    const settings = (await admin.agent.get("/api/v1/admin/settings").expect(200)).body;
+    expect(settings.storage).toMatchObject({ artwork: { ready: true }, virusScan: false });
+    expect(settings.email.templates.find((t: { tag: string }) => t.tag === "production_started").enabled).toBe(false);
+    await admin.agent.get(`${base}/staff_invite`).expect(404);
+
+    const t = (await admin.agent.get(`${base}/order_placed`).expect(200)).body;
+    expect(t.placeholders).toContain("order_number");
+    expect(t.default.message).toContain("{first_name}");
+    const unknown = await send(admin, "put", `${base}/order_placed`, {
+      subject: "Hello {bank_password}",
+      message: null,
+      enabled: true,
+    }).expect(422);
+    expect(unknown.body.code).toBe("PLACEHOLDER_UNKNOWN");
+
+    const wording = { subject: "Thanks, order {order_number}", message: "Hi {first_name}\n\n<b>We have it</b>" };
+    const preview = (
+      await admin.agent.post(`${base}/order_placed/preview`).set("x-csrf-token", admin.csrf).send(wording).expect(200)
+    ).body;
+    expect(preview.subject).toBe("Thanks, order OMP-EXAMPLE-1");
+    expect(preview.html).not.toMatch(/\{[a-z_]+\}/);
+    expect(preview.html).toContain("&lt;b&gt;We have it");
+    await send(admin, "put", `${base}/order_placed`, { ...wording, enabled: true }).expect(200);
+
+    const mail = app.get(EmailService);
+    const message = {
+      ...orderPlaced({
+        name: "Asha Rao",
+        orderNumber: "OMP-T-1",
+        lines: [],
+        totals: { subtotal: "1.00", tax: "0.00", total: "1.00" },
+      }),
+      from: "noreply" as const,
+      to: "asha@example.com",
+    };
+    expect(await mail.send(message)).toBe(true);
+    expect(mail.outbox.at(-1)).toMatchObject({ subject: "Thanks, order OMP-T-1" });
+    expect(mail.outbox.at(-1)!.text).toContain("Hi Asha");
+
+    await send(admin, "put", `${base}/order_placed`, { subject: null, message: null, enabled: false }).expect(200);
+    expect(await mail.send(message)).toBe(false);
+    const back = await send(admin, "put", `${base}/order_placed`, {
+      subject: t.default.subject,
+      message: t.default.message,
+      enabled: true,
+    }).expect(200);
+    expect(back.body).toMatchObject({ subject: null, message: null, enabled: true });
+    await send(admin, "put", `${base}/artwork_link`, { subject: null, message: null, enabled: false }).expect(422);
+  });
+
+  it("finds records and lists waiting work only in modules the person can open", async () => {
+    const customer = await prisma.user.create({
+      data: { kind: "CUSTOMER", name: "Zubin Searchable", phoneE164: `+9198761${String(Date.now()).slice(-5)}` },
+    });
+    const found = (await sales.agent.get("/api/v1/admin/search?q=zubin").expect(200)).body;
+    expect(found).toEqual([expect.objectContaining({ type: "Customer", path: `/customers?customer=${customer.id}` })]);
+    await sales.agent.get("/api/v1/admin/search?q=z").expect(400);
+    const prepress = await signedInStaff(http, prisma, "pre-press", "prepress-search");
+    expect((await prepress.agent.get("/api/v1/admin/search?q=zubin").expect(200)).body).toEqual([]);
+
+    await prisma.quote.create({
+      data: { number: `Q-ALERT-${Date.now()}`, source: "web", contact: { name: "A", phone: "+919876500000" } },
+    });
+    const alerts = (await sales.agent.get("/api/v1/admin/alerts").expect(200)).body;
+    expect(alerts.map((a: { key: string }) => a.key)).toContain("quotes");
+    const theirs = (await prepress.agent.get("/api/v1/admin/alerts").expect(200)).body;
+    expect(theirs.map((a: { key: string }) => a.key)).not.toContain("quotes");
   });
 
   it("is only for staff with settings.write", async () => {

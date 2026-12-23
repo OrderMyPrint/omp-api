@@ -26,6 +26,15 @@ export default function setup() {
       // Catalogue admin fixtures: drafts, test categories and visibility (the seed resets the rest).
       // Commerce fixtures: customers, carts and orders from earlier runs.
       // Sales fixtures: quotations and company accounts.
+      "ALTER TABLE invoices DISABLE TRIGGER invoices_immutable;",
+      "DELETE FROM invoices WHERE type = 'CREDIT_NOTE';",
+      "DELETE FROM invoices;",
+      "ALTER TABLE invoices ENABLE TRIGGER invoices_immutable;",
+      "DELETE FROM email_templates;",
+      "DELETE FROM artwork_links;",
+      "DELETE FROM artwork_versions;",
+      "DELETE FROM shipment_events;",
+      "UPDATE orders SET quote_id = NULL;",
       "DELETE FROM quote_revisions;",
       "DELETE FROM quote_lines;",
       "DELETE FROM quotes;",

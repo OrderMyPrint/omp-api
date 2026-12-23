@@ -1,12 +1,16 @@
 import { Injectable } from "@nestjs/common";
 import Decimal from "decimal.js";
 import type { Prisma, QuoteStatus } from "@prisma/client";
+import { specOf } from "../commerce/cart.service";
+import { istDay } from "../commerce/coupons.service";
+import { nextOrderNumber, type Address } from "../commerce/orders.service";
 import { AuditService, type AuditContext } from "../auth/audit.service";
 import type { StaffContext } from "../auth/auth.service";
 import { CatalogueService } from "../catalogue/catalogue.service";
 import { normalisePhone } from "../commerce/customer-auth";
 import { ProblemException } from "../common/problem";
 import { EmailService } from "../email/email.service";
+import { orderPlaced, quoteReminder } from "../email/order-templates";
 import { quoteRequestAlert, quoteRequestReceived, quoteSent } from "../email/templates";
 import { priceConfiguration, type Configuration } from "../pricing/engine";
 import { PrismaService } from "../prisma/prisma.service";
@@ -38,6 +42,8 @@ const MOVES: Record<QuoteStatus, QuoteStatus[]> = {
   CLARIFICATION: ["UNDER_REVIEW", "ACCEPTED", "DECLINED"],
   ACCEPTED: [],
   DECLINED: ["UNDER_REVIEW"],
+  EXPIRED: ["UNDER_REVIEW"],
+  CONVERTED: [],
 };
 
 const include = {
@@ -45,6 +51,7 @@ const include = {
   revisions: { orderBy: { revision: "desc" } },
   company: { select: { id: true, name: true } },
   assignedTo: { select: { id: true, name: true } },
+  order: { select: { id: true, orderNumber: true } },
 } satisfies Prisma.QuoteInclude;
 type QuoteRow = Prisma.QuoteGetPayload<{ include: typeof include }>;
 
@@ -89,13 +96,14 @@ export class QuotesService {
       notes: q.notes,
       overrideReason: q.overrideReason,
       validUntil: q.validUntil,
+      order: q.order,
       revision: q.revision,
       sentAt: q.sentAt,
       decidedAt: q.decidedAt,
       createdAt: q.createdAt,
       updatedAt: q.updatedAt,
       /** Lines changed since the last revision was sent. */
-      unsentChanges: q.revision > 0 && q.status !== "SENT" && q.status !== "ACCEPTED" && q.status !== "DECLINED",
+      unsentChanges: q.revision > 0 && (q.status === "UNDER_REVIEW" || q.status === "CLARIFICATION"),
       nextStatuses: MOVES[q.status],
       totals: { subtotal: money(q.subtotal), tax: money(q.taxTotal), total: money(q.grandTotal) },
       lines: q.lines.map((l) => ({
@@ -122,7 +130,16 @@ export class QuotesService {
 
   // ------------------------------------------------------------ reading
 
+  /** A sent quotation expires when its "valid until" day is over (India time). */
+  private async expireOverdue() {
+    await this.prisma.quote.updateMany({
+      where: { status: "SENT", validUntil: { lt: new Date(`${istDay(new Date())}T00:00:00Z`) } },
+      data: { status: "EXPIRED" },
+    });
+  }
+
   async list(filter: { q?: string; status?: QuoteStatus }) {
+    await this.expireOverdue();
     const term = filter.q?.trim();
     const rows = await this.prisma.quote.findMany({
       where: {
@@ -173,6 +190,7 @@ export class QuotesService {
   }
 
   async get(id: string) {
+    await this.expireOverdue();
     const q = await this.prisma.quote.findUnique({ where: { id }, include });
     if (!q) throw new ProblemException(404, "QUOTE_NOT_FOUND", "Quotation not found");
     return this.view(q);
@@ -531,10 +549,7 @@ export class QuotesService {
     return this.get(id);
   }
 
-  /**
-   * Records a revision as sent: freezes what was quoted. Delivery to the customer is manual
-   * until an email / SMS provider is chosen (D-25).
-   */
+  /** Records a revision as sent, which freezes what was quoted, and emails it when there is an address. */
   async send(actor: StaffContext, id: string, ctx: AuditContext) {
     const q = await this.prisma.quote.findUnique({ where: { id }, include });
     if (!q) throw new ProblemException(404, "QUOTE_NOT_FOUND", "Quotation not found");
@@ -600,6 +615,7 @@ export class QuotesService {
   }
 
   async move(actor: StaffContext, id: string, status: QuoteStatus, ctx: AuditContext) {
+    await this.expireOverdue();
     const q = await this.prisma.quote.findUnique({ where: { id } });
     if (!q) throw new ProblemException(404, "QUOTE_NOT_FOUND", "Quotation not found");
     if (!MOVES[q.status].includes(status))
@@ -622,6 +638,164 @@ export class QuotesService {
       { type: "quote", id },
       { before: { status: q.status }, after: { status } },
     );
+    return this.get(id);
+  }
+
+  /** Emails the customer a reminder of the quotation they were sent. */
+  async remind(actor: StaffContext, id: string, ctx: AuditContext) {
+    await this.expireOverdue();
+    const q = await this.prisma.quote.findUnique({ where: { id }, include });
+    if (!q) throw new ProblemException(404, "QUOTE_NOT_FOUND", "Quotation not found");
+    if (q.status !== "SENT" || !q.validUntil)
+      throw new ProblemException(409, "QUOTE_NOT_SENT", "Only a sent quotation that is still valid can be reminded");
+    const contact = q.contact as QuoteContact;
+    if (!contact.email) throw new ProblemException(422, "NO_EMAIL", "This quotation has no email address");
+    const view = this.view(q);
+    const sent = await this.email.send({
+      ...quoteReminder({
+        name: contact.name,
+        number: q.number,
+        lines: view.lines.map((l) => ({ description: l.description, quantity: l.quantity, amount: l.lineTotal })),
+        totals: view.totals,
+        validUntil: q.validUntil,
+      }),
+      from: "sales",
+      to: contact.email,
+      // One reminder a day at most.
+      idempotencyKey: `quote-reminder/${q.number}/${istDay(new Date())}`,
+    });
+    if (!sent)
+      throw new ProblemException(502, "EMAIL_FAILED", "The email couldn't be sent", "Check email in Settings.");
+    await this.audit.record({ ...ctx, actorId: actor.user.id }, "quote.reminded", { type: "quote", id });
+    return { sentTo: contact.email };
+  }
+
+  /**
+   * Turns an accepted quotation into an order with exactly what was sent: the last revision's
+   * lines and prices. The order waits for payment, or can start on the company's credit terms.
+   */
+  async convert(
+    actor: StaffContext,
+    id: string,
+    input: { billingAddress: Address; shippingAddress?: Address },
+    ctx: AuditContext,
+  ) {
+    const q = await this.prisma.quote.findUnique({ where: { id }, include });
+    if (!q) throw new ProblemException(404, "QUOTE_NOT_FOUND", "Quotation not found");
+    if (q.order)
+      throw new ProblemException(409, "ALREADY_CONVERTED", `This quotation is already order ${q.order.orderNumber}`);
+    if (q.status !== "ACCEPTED")
+      throw new ProblemException(409, "QUOTE_NOT_ACCEPTED", "Only an accepted quotation can become an order");
+    type View = ReturnType<QuotesService["view"]>;
+    const sent = q.revisions[0]?.snapshot as unknown as {
+      lines: View["lines"];
+      totals: View["totals"];
+      companyName: string | null;
+      gstin: string | null;
+    };
+    if (!sent?.lines.length) throw new ProblemException(409, "QUOTE_NOT_SENT", "This quotation was never sent");
+    const contact = q.contact as QuoteContact;
+    const shipping = input.shippingAddress ?? input.billingAddress;
+
+    const items: Prisma.OrderItemUncheckedCreateWithoutOrderInput[] = [];
+    for (const l of sent.lines) {
+      const row = l.productId
+        ? await this.prisma.product.findUnique({ where: { id: l.productId }, select: { slug: true } })
+        : null;
+      const product = row ? await this.catalogue.load(row.slug).catch(() => null) : null;
+      const config = l.config as Configuration | null;
+      items.push({
+        productId: row ? l.productId : null,
+        productName: product?.row.name ?? l.description,
+        specSnapshot: (product && config
+          ? { ...specOf(product, config), description: l.description }
+          : { options: [], description: l.description }) as unknown as Prisma.InputJsonValue,
+        priceSnapshot: {
+          source: "quotation",
+          quote: { number: q.number, revision: q.revisions[0].revision },
+          lines: [{ code: "quoted", label: `Quoted price (${q.number})`, amount: l.lineSubtotal }],
+          subtotal: l.lineSubtotal,
+          gstRate: l.gstRate,
+          gst: l.taxAmount,
+          total: l.lineTotal,
+          engineUnitPrice: l.engineUnitPrice,
+        } as Prisma.InputJsonValue,
+        // The price came from the quotation, so no pricing version applies.
+        pricingVersionId: null,
+        quantity: l.quantity,
+        unitPrice: l.unitPrice,
+        lineSubtotal: l.lineSubtotal,
+        discountAmount: "0.00",
+        gstRate: l.gstRate,
+        taxAmount: l.taxAmount,
+        lineTotal: l.lineTotal,
+      });
+    }
+
+    const order = await this.prisma.$transaction(
+      async (tx) => {
+        const claimed = await tx.quote.updateMany({
+          where: { id, status: "ACCEPTED" },
+          data: { status: "CONVERTED" },
+        });
+        if (!claimed.count) throw new ProblemException(409, "ALREADY_CONVERTED", "Someone has just converted this");
+        const customer =
+          (await tx.user.findFirst({ where: { phoneE164: contact.phone, kind: "CUSTOMER" } })) ??
+          (await tx.user.create({
+            data: { kind: "CUSTOMER", name: contact.name, phoneE164: contact.phone },
+          }));
+        const created = await tx.order.create({
+          data: {
+            orderNumber: await nextOrderNumber(tx),
+            userId: customer.id,
+            idempotencyKey: `quote:${id}`,
+            quoteId: id,
+            contact: { name: contact.name, phone: contact.phone, email: contact.email ?? null },
+            billingAddress: input.billingAddress as Prisma.InputJsonValue,
+            shippingAddress: shipping as Prisma.InputJsonValue,
+            gstin: sent.gstin,
+            companyName: sent.companyName,
+            placeOfSupplyState: shipping.state,
+            subtotal: sent.totals.subtotal,
+            taxTotal: sent.totals.tax,
+            grandTotal: sent.totals.total,
+            items: { create: items },
+          },
+        });
+        await tx.quote.update({ where: { id }, data: { customerId: customer.id } });
+        await tx.orderEvent.create({
+          data: {
+            orderId: created.id,
+            kind: "order.placed",
+            message: `Order created from quotation ${q.number}`,
+            actorKind: "staff",
+            actorId: actor.user.id,
+          },
+        });
+        await this.audit.record(
+          { ...ctx, actorId: actor.user.id },
+          "quote.converted",
+          { type: "quote", id },
+          { after: { order: created.orderNumber, total: sent.totals.total } },
+          tx,
+        );
+        return created;
+      },
+      { timeout: 20_000, maxWait: 10_000 },
+    );
+    if (contact.email)
+      await this.email.send({
+        ...orderPlaced({
+          name: contact.name,
+          orderNumber: order.orderNumber,
+          lines: sent.lines.map((l) => ({ description: l.description, quantity: l.quantity, amount: l.lineTotal })),
+          totals: sent.totals,
+        }),
+        from: "noreply",
+        replyToTeam: "support",
+        to: contact.email,
+        idempotencyKey: `order-placed/${order.orderNumber}`,
+      });
     return this.get(id);
   }
 }

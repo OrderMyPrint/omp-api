@@ -5,7 +5,8 @@ import { AuditService, type AuditContext } from "../auth/audit.service";
 import type { StaffContext } from "../auth/auth.service";
 import { ProblemException } from "../common/problem";
 import { EmailService } from "../email/email.service";
-import { orderConfirmed } from "../email/templates";
+import { orderCancelled, orderPlaced, paymentExceptionAlert, paymentFailed } from "../email/order-templates";
+import { orderConfirmed, type RenderedEmail } from "../email/templates";
 import { PrismaService } from "../prisma/prisma.service";
 import {
   PAYMENT_PROVIDERS,
@@ -51,7 +52,23 @@ const orderInclude = {
   refunds: { orderBy: { createdAt: "asc" } },
   events: { orderBy: { at: "desc" } },
   user: { select: { id: true, name: true, phoneE164: true, email: true } },
+  quote: { select: { id: true, number: true } },
+  invoices: {
+    orderBy: { issuedAt: "asc" },
+    select: { id: true, number: true, type: true, total: true, issuedAt: true },
+  },
 } satisfies Prisma.OrderInclude;
+/** The next order number, e.g. OMP-2026-000001. Numbers restart each year (India time). */
+export async function nextOrderNumber(tx: Prisma.TransactionClient) {
+  const year = istYear();
+  const seq = await tx.orderSequence.upsert({
+    where: { year },
+    update: { last: { increment: 1 } },
+    create: { year, last: 1 },
+  });
+  return `OMP-${year}-${String(seq.last).padStart(6, "0")}`;
+}
+
 type FullOrder = Prisma.OrderGetPayload<{ include: typeof orderInclude }>;
 
 /**
@@ -76,14 +93,17 @@ export class OrdersService {
     return (this.providers ?? []).find((p): p is TestPaymentProvider => p instanceof TestPaymentProvider) ?? null;
   }
 
-  private async nextNumber(tx: Prisma.TransactionClient) {
-    const year = istYear();
-    const seq = await tx.orderSequence.upsert({
-      where: { year },
-      update: { last: { increment: 1 } },
-      create: { year, last: 1 },
+  /** An order notice from noreply@, answered by support. Skipped when the order has no email address. */
+  private async tell(order: { contact: unknown }, email: (name: string) => RenderedEmail, idempotencyKey: string) {
+    const contact = order.contact as { name?: string; email?: string | null };
+    if (!contact.email) return;
+    await this.email?.send({
+      ...email(contact.name ?? ""),
+      from: "noreply",
+      replyToTeam: "support",
+      to: contact.email,
+      idempotencyKey,
     });
-    return `OMP-${year}-${String(seq.last).padStart(6, "0")}`;
   }
 
   private event(
@@ -159,7 +179,7 @@ export class OrdersService {
         where: { id: customer.user.id },
         data: { name: input.name, ...(input.email ? { email: input.email.toLowerCase() } : {}) },
       });
-      const orderNumber = await this.nextNumber(tx);
+      const orderNumber = await nextOrderNumber(tx);
       const created = await tx.order.create({
         data: {
           orderNumber,
@@ -228,6 +248,26 @@ export class OrdersService {
       await tx.cart.update({ where: { id: cartId }, data: { couponCode: null } });
       return created;
     }, TX);
+    await this.tell(
+      order,
+      (name) =>
+        orderPlaced({
+          name,
+          orderNumber: order.orderNumber,
+          lines: lines.map((l) => ({
+            description: l.product!.row.name,
+            quantity: l.result!.quantity,
+            amount: l.result!.subtotal!,
+          })),
+          totals: {
+            subtotal: money(order.subtotal),
+            discount: money(order.discountTotal),
+            tax: money(order.taxTotal),
+            total: money(order.grandTotal),
+          },
+        }),
+      `order-placed/${order.orderNumber}`,
+    );
     return this.customerOrder(customer, order.orderNumber);
   }
 
@@ -324,13 +364,17 @@ export class OrdersService {
       include: { order: true },
     });
     let paidOrderId: string | null = null;
+    let failed = false;
+    let exception: string | null = null;
     try {
       const result = await this.prisma.$transaction(async (tx) => {
         let outcome = "applied";
         if (!payment) outcome = "ignored";
         else if (ev.kind === "payment.captured") {
-          if (!new Decimal(ev.amount).equals(payment.amount)) outcome = "rejected";
-          else if (payment.status === "CAPTURED") outcome = "ignored";
+          if (!new Decimal(ev.amount).equals(payment.amount)) {
+            outcome = "rejected";
+            exception = `The gateway reported ₹${ev.amount}, but the payment was for ₹${money(payment.amount)}. It wasn't accepted.`;
+          } else if (payment.status === "CAPTURED") outcome = "ignored";
           else {
             await tx.payment.update({
               where: { id: payment.id },
@@ -345,6 +389,9 @@ export class OrdersService {
               });
             } else {
               // Paid after cancellation, or a second payment: the money goes back.
+              exception = order.cancelledAt
+                ? "A payment arrived after the order was cancelled. A refund is waiting for approval."
+                : "A second payment arrived for an order that was already paid. A refund is waiting for approval.";
               await tx.refund.create({
                 data: {
                   orderId: order.id,
@@ -365,6 +412,7 @@ export class OrdersService {
         } else if (ev.kind === "payment.failed") {
           if (payment.status === "CREATED") {
             await tx.payment.update({ where: { id: payment.id }, data: { status: "FAILED", failedAt: new Date() } });
+            failed = true;
             await this.event(tx, payment.orderId, "payment.failed", "Payment failed or was cancelled", {
               kind: "system",
             });
@@ -386,6 +434,22 @@ export class OrdersService {
         return { outcome };
       }, TX);
       if (paidOrderId) await this.emailConfirmation(paidOrderId);
+      if (failed && payment && payment.order.status === "AWAITING_PAYMENT")
+        await this.tell(
+          payment.order,
+          (name) => paymentFailed({ name, orderNumber: payment.order.orderNumber, amount: money(payment.amount) }),
+          `payment-failed/${payment.id}`,
+        );
+      if (exception && payment)
+        await this.email?.sendToRole("finance", {
+          ...paymentExceptionAlert({
+            orderNumber: payment.order.orderNumber,
+            amount: money(payment.amount),
+            reason: exception,
+          }),
+          from: "noreply",
+          idempotencyKey: `payment-exception/${ev.eventId}`,
+        });
       return result;
     } catch (error) {
       // Same event id again: already processed.
@@ -470,6 +534,8 @@ export class OrdersService {
       cancelledAt: order.cancelledAt,
       placedAt: order.placedAt,
       paidAt: order.paidAt,
+      quote: order.quote,
+      invoices: order.invoices.map((i) => ({ ...i, total: money(i.total) })),
       contact: order.contact,
       customer: { id: order.user.id, name: order.user.name, phone: order.user.phoneE164 },
       billingAddress: order.billingAddress,
@@ -594,7 +660,7 @@ export class OrdersService {
     const [paymentEvents, versions, actors] = await Promise.all([
       this.prisma.paymentEvent.findMany({ where: { orderId: id }, orderBy: { receivedAt: "asc" } }),
       this.prisma.pricingVersion.findMany({
-        where: { id: { in: order.items.map((i) => i.pricingVersionId) } },
+        where: { id: { in: order.items.flatMap((i) => i.pricingVersionId ?? []) } },
         select: { id: true, versionNo: true },
       }),
       this.prisma.user.findMany({
@@ -628,6 +694,22 @@ export class OrdersService {
     const order = await this.prisma.order.findUnique({ where: { id } });
     if (!order) throw new ProblemException(404, "NOT_FOUND", "Order not found");
     return order;
+  }
+
+  /** An internal note on the order's timeline. Customers never see notes. */
+  async addNote(actor: StaffContext, id: string, text: string, ctx: AuditContext) {
+    await this.load(id);
+    await this.prisma.$transaction(async (tx) => {
+      await this.event(tx, id, "note.added", text, { kind: "staff", id: actor.user.id });
+      await this.audit.record(
+        { ...ctx, actorId: actor.user.id },
+        "orders.note_added",
+        { type: "order", id },
+        undefined,
+        tx,
+      );
+    }, TX);
+    return this.adminOrder(id);
   }
 
   async hold(
@@ -772,6 +854,18 @@ export class OrdersService {
         tx,
       );
     }, TX);
+    await this.tell(
+      order,
+      (name) =>
+        orderCancelled({
+          name,
+          orderNumber: order.orderNumber,
+          items: targets.map((i) => i.productName),
+          whole: everything,
+          refund: refundAmount.gt(0) ? refundAmount.toFixed(2) : null,
+        }),
+      `order-cancelled/${order.orderNumber}/${targets.map((i) => i.id.slice(0, 8)).join("")}`,
+    );
     return this.adminOrder(id);
   }
 

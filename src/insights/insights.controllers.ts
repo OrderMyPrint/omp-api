@@ -1,4 +1,4 @@
-import { Body, Controller, Get, Header, HttpCode, Post, Put, Query, Req, UseGuards } from "@nestjs/common";
+import { Body, Controller, Get, Header, HttpCode, Param, Post, Put, Query, Req, UseGuards } from "@nestjs/common";
 import { Throttle } from "@nestjs/throttler";
 import { ApiOperation, ApiTags } from "@nestjs/swagger";
 import type { Request } from "express";
@@ -9,6 +9,7 @@ import { RequirePermissions, RequireStepUp, Staff, StaffGuard } from "../auth/st
 import { istDay } from "../commerce/coupons.service";
 import { ProblemException } from "../common/problem";
 import { InsightsService } from "./insights.service";
+import { WorkspaceService } from "./workspace.service";
 
 const ctxOf = (req: Request) => ({ ip: clientIp(req), userAgent: userAgent(req) });
 const day = z.string().regex(/^\d{4}-\d{2}-\d{2}$/, "Use a date like 2026-12-01");
@@ -19,6 +20,18 @@ const optionalText = (max: number) =>
     .max(max)
     .transform((v) => v || null)
     .nullable();
+
+/** 1–3 letters or digits: PREFIX/26-27/00001 must fit the 16 characters GST allows. */
+const prefix = z
+  .string()
+  .trim()
+  .toUpperCase()
+  .transform((v) => v || null)
+  .nullable()
+  .refine((v) => v === null || /^[A-Z0-9]{1,3}$/.test(v), "Use 1 to 3 letters or digits, like INV")
+  .optional();
+const templateTag = z.string().regex(/^[a-z_]{3,60}$/);
+const wording = { subject: optionalText(150), message: optionalText(2000) };
 
 /** From/to days for reports; defaults to this month so far (India time). Up to a year at a time. */
 function reportRange(query: Record<string, string>) {
@@ -36,7 +49,25 @@ function reportRange(query: Record<string, string>) {
 @Controller("admin")
 @UseGuards(StaffGuard)
 export class AdminInsightsController {
-  constructor(private readonly insights: InsightsService) {}
+  constructor(
+    private readonly insights: InsightsService,
+    private readonly workspace: WorkspaceService,
+  ) {}
+
+  @Get("search")
+  @Header("Cache-Control", "no-store")
+  @ApiOperation({ summary: "Find orders, quotations, customers and more; only in modules the person can open" })
+  search(@Query() query: Record<string, string>, @Staff() s: StaffContext) {
+    const { q } = z.object({ q: z.string().trim().min(2).max(80) }).parse(query);
+    return this.workspace.search(s, q);
+  }
+
+  @Get("alerts")
+  @Header("Cache-Control", "no-store")
+  @ApiOperation({ summary: "Work waiting for this person: files to review, quotations to answer, refunds to approve…" })
+  alerts(@Staff() s: StaffContext) {
+    return this.workspace.alerts(s);
+  }
 
   @Get("dashboard")
   @RequirePermissions("dashboard.read")
@@ -105,10 +136,37 @@ export class AdminInsightsController {
         grievanceOfficer: z
           .object({ name: z.string().trim().min(2).max(120), email: z.string().trim().toLowerCase().email().max(200) })
           .nullable(),
+        invoicePrefix: prefix,
+        creditNotePrefix: prefix,
       })
       .strict()
       .parse(body);
     return this.insights.saveBusiness(s, input, ctxOf(req));
+  }
+
+  @Get("settings/email/templates/:tag")
+  @RequirePermissions("settings.write")
+  emailTemplate(@Param("tag") tag: string) {
+    return this.insights.emailTemplate(templateTag.parse(tag));
+  }
+
+  @Post("settings/email/templates/:tag/preview")
+  @HttpCode(200)
+  @RequirePermissions("settings.write")
+  @ApiOperation({ summary: "Render an email with example values" })
+  previewEmailTemplate(@Param("tag") tag: string, @Body() body: unknown) {
+    return this.insights.previewEmailTemplate(templateTag.parse(tag), z.object(wording).strict().parse(body));
+  }
+
+  @Put("settings/email/templates/:tag")
+  @RequirePermissions("settings.write")
+  @ApiOperation({ summary: "Reword an email or switch it on or off; empty text goes back to the built-in wording" })
+  saveEmailTemplate(@Param("tag") tag: string, @Body() body: unknown, @Staff() s: StaffContext, @Req() req: Request) {
+    const input = z
+      .object({ ...wording, enabled: z.boolean() })
+      .strict()
+      .parse(body);
+    return this.insights.saveEmailTemplate(s, templateTag.parse(tag), input, ctxOf(req));
   }
 
   @Post("settings/email/test")

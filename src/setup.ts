@@ -7,6 +7,7 @@ import { liveStorefrontOrigins } from "./common/public-urls";
 import { AppModule } from "./app.module";
 import { ProblemFilter } from "./common/problem";
 import { DOCS_CDN_ORIGIN, mountDocs } from "./docs";
+import { isProductionDeployment } from "./providers/providers";
 
 export const API_PREFIX = "api/v1";
 
@@ -39,18 +40,20 @@ export function configureApp(app: INestApplication): INestApplication {
   // origins may send the staff session cookie (credentials) to /admin routes.
   const storefront = new Set([...allowedOrigins(), ...liveStorefrontOrigins()]);
   const admin = new Set(allowedOrigins(process.env.ADMIN_ORIGINS ?? ""));
+  // Development only: uploads go to the API's local file store instead of Vercel Blob.
+  const localPut = process.env.STORAGE_PROVIDER === "local" && !isProductionDeployment() ? ["PUT"] : [];
   app.enableCors((req: { headers: { origin?: string } }, cb: (err: Error | null, options: object) => void) => {
     const origin = req.headers.origin ?? "";
     if (admin.has(origin))
       return cb(null, {
         origin: true,
         credentials: true,
-        methods: ["GET", "POST", "PATCH", "DELETE"],
+        methods: ["GET", "POST", "PUT", "PATCH", "DELETE"],
         allowedHeaders: ["content-type", "x-csrf-token"],
         maxAge: 600,
       });
     if (storefront.has(origin))
-      return cb(null, { origin: true, credentials: false, methods: ["GET", "POST"], maxAge: 600 });
+      return cb(null, { origin: true, credentials: false, methods: ["GET", "POST", ...localPut], maxAge: 600 });
     return cb(null, { origin: false });
   });
   app.setGlobalPrefix(API_PREFIX);

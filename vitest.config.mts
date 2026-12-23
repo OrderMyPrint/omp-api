@@ -21,6 +21,9 @@ const testEnv = {
   // Email (D-07): recorded in memory, nothing is sent.
   EMAIL_PROVIDER: "console",
   EMAIL_DOMAIN: "example.test",
+  // File storage (D-05): local files instead of Vercel Blob.
+  STORAGE_PROVIDER: "local",
+  STORAGE_DIR: "uploads/test",
 };
 Object.assign(process.env, testEnv); // for test/global-setup.ts (runs in this process)
 

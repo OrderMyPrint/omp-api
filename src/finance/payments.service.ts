@@ -1,9 +1,12 @@
-import { Injectable } from "@nestjs/common";
+import { Injectable, Optional } from "@nestjs/common";
 import Decimal from "decimal.js";
 import type { PaymentStatus, Prisma, RefundStatus } from "@prisma/client";
 import { AuditService, type AuditContext } from "../auth/audit.service";
 import type { StaffContext } from "../auth/auth.service";
 import { ProblemException } from "../common/problem";
+import { EmailService } from "../email/email.service";
+import { refundApproved, refundProcessed } from "../email/order-templates";
+import type { RenderedEmail } from "../email/templates";
 import { PrismaService } from "../prisma/prisma.service";
 
 const money = (d: Prisma.Decimal | Decimal | string | number) => new Decimal(d.toString()).toFixed(2);
@@ -23,7 +26,20 @@ export class PaymentsService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly audit: AuditService,
+    @Optional() private readonly email?: EmailService,
   ) {}
+
+  private async tell(order: { contact: unknown }, key: string, email: (name: string) => RenderedEmail) {
+    const contact = order.contact as { name?: string; email?: string | null };
+    if (contact.email)
+      await this.email?.send({
+        ...email(contact.name ?? ""),
+        from: "noreply",
+        replyToTeam: "support",
+        to: contact.email,
+        idempotencyKey: key,
+      });
+  }
 
   private async names(ids: (string | null | undefined)[]) {
     const unique = [...new Set(ids.filter((id): id is string => !!id))];
@@ -265,6 +281,9 @@ export class PaymentsService {
         tx,
       );
     }, TX);
+    await this.tell(r.order, `refund-approved/${id}`, (name) =>
+      refundApproved({ name, orderNumber: r.order.orderNumber, amount: money(r.amount) }),
+    );
     return this.refund(id);
   }
 
@@ -332,6 +351,9 @@ export class PaymentsService {
         tx,
       );
     }, TX);
+    await this.tell(r.order, `refund-processed/${id}`, (name) =>
+      refundProcessed({ name, orderNumber: r.order.orderNumber, amount: money(r.amount), ...input }),
+    );
     return this.refund(id);
   }
 }

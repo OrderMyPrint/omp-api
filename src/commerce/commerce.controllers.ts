@@ -39,7 +39,7 @@ const configuration = z
     colours: z.record(key, z.number().int().min(0).max(100)).optional(),
   })
   .strict();
-const address = z
+export const address = z
   .object({
     name: z.string().trim().min(2).max(80),
     line1: z.string().trim().min(3).max(120),
@@ -374,6 +374,18 @@ export class AdminOrdersController {
   @RequirePermissions("orders.read")
   one(@Param("id") id: string) {
     return this.orders.adminOrder(uuid.parse(id));
+  }
+
+  @Post(":id/notes")
+  @HttpCode(200)
+  @RequirePermissions("orders.write")
+  @ApiOperation({ summary: "Add an internal note to the order's timeline (customers never see it)" })
+  note(@Param("id") id: string, @Body() body: unknown, @Staff() s: StaffContext, @Req() req: Request) {
+    const { text } = z
+      .object({ text: z.string().trim().min(1).max(1000) })
+      .strict()
+      .parse(body);
+    return this.orders.addNote(s, uuid.parse(id), text, ctxOf(req));
   }
 
   @Post(":id/hold")

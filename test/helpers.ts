@@ -45,3 +45,37 @@ export async function signedInStaff(
 
 /** A code for the next 30 s window, so it isn't rejected as a replay of the last one. */
 export const nextCode = (secret: string) => totp(secret, Date.now() + 30_000);
+
+/** Marks every artwork slot of an order as cleared, so production can start (written straight to the database). */
+export async function clearArtwork(prisma: PrismaClient, orderId: string) {
+  const items = await prisma.orderItem.findMany({
+    where: { orderId },
+    include: { product: { include: { artworkSlots: true } } },
+  });
+  for (const item of items)
+    for (const slot of item.product?.artworkSlots.length
+      ? item.product.artworkSlots
+      : [{ key: "artwork", label: "Artwork" }])
+      await prisma.artworkVersion.create({
+        data: {
+          orderItemId: item.id,
+          slotKey: slot.key,
+          slotLabel: slot.label,
+          version: 1,
+          status: "WAIVED",
+          fileName: "",
+          extension: "",
+          sizeBytes: 0,
+          uploadedByKind: "staff",
+          submittedAt: new Date(),
+          reviewedAt: new Date(),
+          reviewMessage: "Test fixture",
+        },
+      });
+}
+
+/** The path and query of an absolute link, for supertest. */
+export const pathOf = (url: string) => {
+  const u = new URL(url);
+  return u.pathname + u.search;
+};

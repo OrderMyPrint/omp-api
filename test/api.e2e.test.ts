@@ -32,7 +32,12 @@ const visitingCards = {
 describe("health", () => {
   it("reports the database as reachable", async () => {
     const res = await request(http).get("/api/v1/health").expect(200);
-    expect(res.body).toEqual({ status: "ok", database: "ok", email: "console" });
+    expect(res.body).toEqual({
+      status: "ok",
+      database: "ok",
+      email: "console",
+      storage: { artwork: "local", media: "local" },
+    });
     expect(res.headers["x-powered-by"]).toBeUndefined();
     expect(res.headers["x-content-type-options"]).toBe("nosniff");
   });
